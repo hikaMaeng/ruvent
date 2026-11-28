@@ -8,15 +8,17 @@
 cargo xtask verify            # 모든 관문. 변경은 이것이 통과해야 끝난다
 cargo xtask verify --deep     # 위 + 속성 테스트를 사례 10만 개로
 cargo xtask mutants           # 코어 핵심 파일의 변이 테스트 (cargo-mutants 필요)
-cargo run --release -p ruvent --example bench   # 측정
+cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 시간 계측, 발송 팬아웃
 ```
 
-마지막 실행 기록: [reports/test-2026-11-26-answer-channels.txt](reports/test-2026-11-26-answer-channels.txt) (v4.8: 요청별 응답 채널, 요청자 제거, 엔벨롭에서 `reply`·`correlation` 제거, wire v3·저널 형식 4. 관문 11개 ok, 257 통과·0 실패). 그 전: [reports/test-2026-11-26-skeleton.txt](reports/test-2026-11-26-skeleton.txt) (v4.7).
+마지막 실행 기록: [reports/test-2026-11-28-ledger-profile.txt](reports/test-2026-11-28-ledger-profile.txt) (장부 시간 계측 추가. 관문 11개 ok, 265 통과·0 실패).
+그 전: [reports/test-2026-11-26-answer-channels.txt](reports/test-2026-11-26-answer-channels.txt) (v4.8: 요청별 응답 채널, 요청자 제거, 엔벨롭에서 `reply`·`correlation` 제거, wire v3·저널 형식 4. 관문 11개 ok, 257 통과·0 실패). 그 전: [reports/test-2026-11-26-skeleton.txt](reports/test-2026-11-26-skeleton.txt) (v4.7).
 그 전: [reports/test-2026-11-25-overhaul.txt](reports/test-2026-11-25-overhaul.txt) (개편 계획 v4.6 구현 뒤),
 [reports/test-2026-11-23-proxy-review.txt](reports/test-2026-11-23-proxy-review.txt) (프록시 리뷰 지적 반영과 구조 분리 뒤).
 그 전 기록: [reports/test-2026-11-23-proxy.txt](reports/test-2026-11-23-proxy.txt) (프록시를 라이브러리 하나로 합친 뒤),
 [reports/test-2026-11-23.txt](reports/test-2026-11-23.txt). 측정:
-[reports/bench-2026-11-23.txt](reports/bench-2026-11-23.txt).
+[reports/bench-2026-11-28-ledger-profile.txt](reports/bench-2026-11-28-ledger-profile.txt)(장부 시간 계측과 발송 팬아웃),
+그 전 [reports/bench-2026-11-23.txt](reports/bench-2026-11-23.txt).
 
 `verify`는 아래 순서로 돌고, 처음 실패한 관문에서 멈춘다. 관문마다 `gate name=… status=ok|failed` 한 줄을 남긴다.
 
@@ -131,7 +133,7 @@ cargo run --release -p ruvent --example bench   # 측정
 | 저널 형식 4(레코드 집합, 세그먼트 컨테이너, 체크포인트 파일, 스트리밍 복구) | `every_record_kind_survives_a_reopen_and_payloads_stay_on_disk`, `a_claim_removed_in_the_same_frame_is_not_written_and_keeps_its_serial`, `a_second_engine_cannot_open_a_log_in_use`, `a_single_file_or_older_journal_is_refused_and_left_byte_for_byte`, `a_torn_last_frame_is_cut_and_everything_before_it_recovered`, `damage_in_the_middle_of_the_log_stops_recovery_instead_of_cutting_it`, `a_completion_frame_cut_at_any_byte_recovers_all_or_nothing`, `segments_roll_at_their_size_and_each_decodes_on_its_own`, `recovery_reads_the_checkpoint_and_the_tail_from_its_start`, `an_unfinished_checkpoint_is_ignored_and_the_previous_one_read`, `a_damaged_checkpoint_stops_recovery` |
 | 운영 스냅샷 | `a_snapshot_file_holds_both_kinds_and_reads_back`, `the_configuration_picks_types_on_every_channel`, `chosen_types_are_collected_into_snapshot_files` |
 | 구독·대기분 | `the_backlog_comes_in_pages_in_work_key_order`, `the_subscription_marker_precedes_the_answer` |
-| 엔진 태스크 | `the_operations_work_through_the_in_process_client`, `after_shutdown_calls_fail_as_closed` |
+| 엔진 태스크 | `the_operations_work_through_the_in_process_client`, `after_shutdown_calls_fail_as_closed`, `the_ledger_profile_counts_only_when_asked` |
 
 ## 인수 (`crates/ruvent/tests/acceptance/requirements.rs`)
 

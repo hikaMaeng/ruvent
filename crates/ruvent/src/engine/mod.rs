@@ -26,6 +26,7 @@
 
 pub mod config;
 pub mod ops;
+pub mod profile;
 pub mod state;
 mod storage;
 
@@ -35,6 +36,7 @@ use crate::snapshot::{Collector, SnapshotStats};
 use bytes::Bytes;
 use config::EngineConfig;
 use ops::{Call, Hello, Outbound, Pressure, SessionId};
+use profile::LedgerProfile;
 use state::{Effects, IdSource, State, Warm, V7};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -105,6 +107,7 @@ pub struct Engine {
     server_id: [u8; 16],
     gauge: Arc<Gauge>,
     spool: Option<Spool>,
+    profile: Option<Arc<LedgerProfile>>,
 }
 
 /// One connection to the engine, below the client API: send calls, read
@@ -206,6 +209,7 @@ impl Engine {
         let server_id = state.server_id();
         let gauge = Arc::new(Gauge::default());
         gauge.set(state.pressure());
+        let profile = config.profile.then(|| Arc::new(LedgerProfile::default()));
         let (reads, read_rx) = Reads::new(parts.bodies, config.storage.max_reads);
         let checkpoints = parts.checkpoints.filter(|_| journaled).map(storage::spawn_checkpoints);
         let chores = parts.chores.filter(|_| journaled).map(storage::spawn_chores);
@@ -253,10 +257,11 @@ impl Engine {
             spool: spool.clone(),
             gauge: gauge.clone(),
             failure: None,
+            profile: profile.clone(),
         };
         core.route(effects);
         tokio::spawn(core.run());
-        Ok(Engine { ops, next_session: Arc::new(AtomicU64::new(1)), stopped, outbound: config.outbound.max(1), snapshot, clock, generation, server_id, gauge, spool })
+        Ok(Engine { ops, next_session: Arc::new(AtomicU64::new(1)), stopped, outbound: config.outbound.max(1), snapshot, clock, generation, server_id, gauge, spool, profile })
     }
 
     /// Opens a connection. Its first message is `Welcome`, or `Bye`.
@@ -288,6 +293,11 @@ impl Engine {
     /// The operational snapshot's counters, if one is configured.
     pub fn snapshot_stats(&self) -> Option<Arc<SnapshotStats>> {
         self.snapshot.clone()
+    }
+
+    /// Where the ledger task spends its time, if `EngineConfig::profile` is on.
+    pub fn ledger_profile(&self) -> Option<Arc<LedgerProfile>> {
+        self.profile.clone()
     }
 
     /// The accumulated uptime now, in ms: the clock of `Assignment::until`.
@@ -386,6 +396,27 @@ enum Wake {
     Read(Option<(u64, io::Result<Bytes>)>),
     Checkpoint(Option<Answer>),
     Chore(Option<Done>),
+}
+
+/// Which profile bucket a wake's handling goes to. A received batch
+/// charges its own parts in `Core::apply`.
+#[derive(Clone, Copy)]
+enum Charge {
+    Apply,
+    Landed,
+    Due,
+    Other,
+}
+
+impl Charge {
+    fn of(wake: &Wake) -> Self {
+        match wake {
+            Wake::Received(n) if *n > 0 => Charge::Apply,
+            Wake::Landed(_) => Charge::Landed,
+            Wake::Due => Charge::Due,
+            _ => Charge::Other,
+        }
+    }
 }
 
 /// The outcome of the flight in progress; never resolves when there is none.
@@ -487,6 +518,8 @@ struct Core {
     gauge: Arc<Gauge>,
     /// The reason to stop, found while routing.
     failure: Option<EngineError>,
+    /// Time counters (`EngineConfig::profile`); `None`: no clock is read.
+    profile: Option<Arc<LedgerProfile>>,
 }
 
 impl Core {
@@ -510,6 +543,7 @@ impl Core {
                 }
             }
             let after = self.state.next_due().map(|at| at.saturating_sub(self.clock.now()));
+            let waited = self.mark();
             let event = {
                 let flight = &mut self.flight;
                 let inbox = &mut self.inbox;
@@ -526,6 +560,11 @@ impl Core {
                     () = due(after), if accepting => Wake::Due,
                 }
             };
+            let woke = self.lap(waited, |profile| &profile.idle_ns);
+            if let Some(profile) = &self.profile {
+                profile.wakes.fetch_add(1, Ordering::Relaxed);
+            }
+            let charge = Charge::of(&event);
             match event {
                 Wake::Landed(done) => match (done, self.flight.take()) {
                     (Some(Ok(written)), Some(flight)) => self.landed(flight, written),
@@ -550,6 +589,12 @@ impl Core {
                 Wake::Chore(Some(done)) => self.chore_done(done),
                 Wake::Chore(None) => break Err(EngineError("the chores are gone".into())),
             }
+            let handled = match charge {
+                Charge::Apply => self.mark(),
+                Charge::Landed => self.lap(woke, |profile| &profile.landed_ns),
+                Charge::Due => self.lap(woke, |profile| &profile.due_ns),
+                Charge::Other => self.lap(woke, |profile| &profile.other_ns),
+            };
             if accepting {
                 self.tend_checkpoint();
             }
@@ -557,6 +602,7 @@ impl Core {
                 break Err(error);
             }
             self.gauge.set(self.state.pressure());
+            self.lap(handled, |profile| &profile.upkeep_ns);
         };
         // Held sends of an unfinished write are dropped with the connections.
         self.conns.clear();
@@ -588,6 +634,12 @@ impl Core {
     }
 
     fn apply(&mut self, batch: &mut Vec<Op>) {
+        let started = self.mark();
+        if let Some(profile) = &self.profile {
+            profile.batches.fetch_add(1, Ordering::Relaxed);
+            profile.ops.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            profile.batch_max.fetch_max(batch.len() as u64, Ordering::Relaxed);
+        }
         self.begin();
         for op in batch.drain(..) {
             match op {
@@ -604,8 +656,24 @@ impl Core {
                 Op::Shutdown { done } => self.shutdown.push(done),
             }
         }
+        let applied = self.lap(started, |profile| &profile.state_ns);
         let effects = self.state.take();
+        let taken = self.lap(applied, |profile| &profile.take_ns);
         self.route(effects);
+        self.lap(taken, |profile| &profile.route_ns);
+    }
+
+    /// The time now, if the ledger is profiled.
+    fn mark(&self) -> Option<std::time::Instant> {
+        self.profile.as_ref().map(|_| std::time::Instant::now())
+    }
+
+    /// Adds the time since `since` to one bucket; returns the time now.
+    fn lap(&self, since: Option<std::time::Instant>, bucket: fn(&LedgerProfile) -> &AtomicU64) -> Option<std::time::Instant> {
+        let (Some(profile), Some(since)) = (&self.profile, since) else { return None };
+        let now = std::time::Instant::now();
+        bucket(profile).fetch_add(u64::try_from(now.duration_since(since).as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Some(now)
     }
 
     /// Drops a connection's ends and held sends; returns the event ids of the
@@ -657,6 +725,9 @@ impl Core {
     fn route(&mut self, effects: Effects) {
         let mut effects = effects;
         loop {
+            if let Some(profile) = &self.profile {
+                profile.sends.fetch_add(effects.sends.len() as u64, Ordering::Relaxed);
+            }
             let mut dropped = Vec::new();
             for send in effects.sends {
                 let gate = send.gate.filter(|gate| *gate > self.landed).unwrap_or(0);
@@ -816,6 +887,9 @@ impl Core {
         let (done_tx, done) = oneshot::channel();
         let number = self.next_flight;
         self.next_flight += 1;
+        if let Some(profile) = &self.profile {
+            profile.flights.fetch_add(1, Ordering::Relaxed);
+        }
         let first = self.pending_first;
         let count = records.len() as u64;
         let job = Job::Append(Batch { uptime: self.clock.now(), commit: number, first, records }, done_tx);

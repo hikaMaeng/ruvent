@@ -112,6 +112,9 @@ pub struct EngineConfig {
     /// S3, S4, S6, S17: segments, checkpoints, disk budget, the read path.
     /// The segment size must match the one the log was opened with.
     pub storage: StorageConfig,
+    /// Counts where the ledger task spends its time ([`crate::engine::profile`]),
+    /// read with `Engine::ledger_profile`. Off: no clock is read.
+    pub profile: bool,
 }
 
 impl Default for EngineConfig {
@@ -132,6 +135,7 @@ impl Default for EngineConfig {
             memory: MemoryConfig::default(),
             stats_top: 16,
             storage: StorageConfig::default(),
+            profile: false,
         }
     }
 }

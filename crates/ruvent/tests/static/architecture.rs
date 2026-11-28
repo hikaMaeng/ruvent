@@ -66,7 +66,7 @@ const SUBLAYERS: &[(&str, Parts)] = &[
             ("segment", &["bodies", "checkpoint", "codec", "recover", "spool"]),
         ],
     ),
-    ("engine", &[("config", &[]), ("ops", &[]), ("state", &["config", "ops"]), ("storage", &["ops"])]),
+    ("engine", &[("config", &[]), ("ops", &[]), ("profile", &["config"]), ("state", &["config", "ops"]), ("storage", &["ops"])]),
 ];
 
 /// One module's parts: each part and the parts it may name.

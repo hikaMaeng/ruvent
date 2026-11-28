@@ -123,5 +123,6 @@ cargo xtask verify
 ```
 
 검사 11단계(서식, 린트, API 문서, 정적, 상태 기계, 런타임, 인수, 프로토콜, 서버, 워커, 프록시)를 차례로 돌린다. 마지막 실행 기록은
-[docs/reports/test-2026-11-26-worker-uuid-claim.txt](docs/reports/test-2026-11-26-worker-uuid-claim.txt)이고 시험 264개가 통과,
-0개가 실패했다. 측정 기록은 [docs/reports/bench-2026-11-23.txt](docs/reports/bench-2026-11-23.txt)에 있다(판본 5.1 이전 엔진).
+[docs/reports/test-2026-11-28-ledger-profile.txt](docs/reports/test-2026-11-28-ledger-profile.txt)이고 시험 265개가 통과,
+0개가 실패했다. 측정 기록은 [docs/reports/bench-2026-11-28-ledger-profile.txt](docs/reports/bench-2026-11-28-ledger-profile.txt)에 있다
+(장부 시간 계측과 발송 팬아웃). 그 전 기록은 [docs/reports/bench-2026-11-23.txt](docs/reports/bench-2026-11-23.txt)다(판본 5.1 이전 엔진).

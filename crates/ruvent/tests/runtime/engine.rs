@@ -227,3 +227,35 @@ async fn grants_are_methods_and_a_subscription_hands_over_every_type() {
     narrow.committed(seq).await.unwrap();
     assert!(matches!(next_event(&mut watched).await, Some(Incoming::Delivery(event)) if event.event_type == 12));
 }
+
+/// `EngineConfig::profile` off: no counters. On: a lifecycle and a dispatch
+/// move the counters that name them, and nothing is reset between readings.
+#[tokio::test]
+async fn the_ledger_profile_counts_only_when_asked() {
+    let quiet = Engine::volatile(EngineConfig::default()).await;
+    assert!(quiet.ledger_profile().is_none(), "off by default");
+
+    let engine = Engine::volatile(EngineConfig { profile: true, ..EngineConfig::default() }).await;
+    let profile = engine.ledger_profile().expect("on");
+    let before = profile.read();
+    let (producer, _) = producer(&engine).await;
+    let (observer, mut watched) = observer(&engine).await;
+    let (worker, _) = worker(&engine).await;
+    observer.subscribe(ch("seen"), None).await.unwrap();
+    let (seq, id) = producer.register(work("work")).await.unwrap();
+    producer.committed(seq).await.unwrap();
+    worker.claim(id, WORKER, Duration::from_secs(30)).await.unwrap();
+    let done = worker.complete(id, WORKER, vec![Envelope::dispatch(ch("seen"), 30, Bytes::from_static(b"x"))]).await.unwrap();
+    worker.committed(done).await.unwrap();
+    assert!(matches!(next_event(&mut watched).await, Some(Incoming::Delivery(_))), "the follow-up reached the subscriber");
+
+    let after = profile.read();
+    let run = after.since(&before);
+    assert!(run.ops >= 7, "three opens, subscribe, register, claim, complete: {run:?}");
+    assert!(run.batches >= 1 && run.batches <= run.ops, "{run:?}");
+    assert!(run.wakes >= run.batches, "{run:?}");
+    assert!(run.sends >= 1, "at least the delivery was routed: {run:?}");
+    assert!(run.state_ns > 0 && run.route_ns > 0, "the parts a batch goes through: {run:?}");
+    assert!(run.busy_ns() >= run.state_ns + run.route_ns, "{run:?}");
+    assert!(profile.read().ops >= after.ops, "the counters only grow");
+}

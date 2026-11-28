@@ -1,0 +1,90 @@
+# cargo run --release -p ruvent --example bench   (target/release/examples/bench.exe, run 3 times back to back)
+# date_utc: 2026-11-28T07:09:25Z
+# tree: 759e54f5484f81c9fd25d055077aacd48b04a5c0 + uncommitted: engine/profile.rs (new), EngineConfig::profile, Core timing, examples/bench.rs (see the commit that adds this file)
+# host: Windows-11-10.0.26300-SP0 AMD64 Family 23 Model 49 Stepping 0, AuthenticAMD
+# rustc 1.96.0 (ac68faa20 2026-05-25)
+# bench.exe sha256: 736e1e96fdf48e170d9ec37e8736481711bf7a3bb641ad5073b220789536cf62
+# tokio runtime: #[tokio::main] multi-thread, worker threads = available_parallelism
+
+## run 1
+workers=64 payload=16B runtime_threads=48
+mode=volatile cycles=200000 seconds=0.869 cycles/s=230156
+mode=volatile+profile workers=64 cycles=200000 seconds=0.854 cycles/s=234206
+ledger mode=volatile+profile workers=64 busy=91.8% busy_ms=775.8 idle_ms=69.6 | of busy: state=55.0% take=6.6% route=37.9% landed=0.0% due=0.0% other=0.0% upkeep=0.5% | wakes=35045 batches=35045 ops=600256 ops/batch=17.1 batch_max=64 sends=600128 flights=0
+mode=volatile+profile workers=256 cycles=199936 seconds=0.781 cycles/s=256152
+ledger mode=volatile+profile workers=256 busy=94.7% busy_ms=737.4 idle_ms=41.3 | of busy: state=55.1% take=5.8% route=38.9% landed=0.0% due=0.0% other=0.0% upkeep=0.1% | wakes=5741 batches=5741 ops=600832 ops/batch=104.7 batch_max=256 sends=600320 flights=0
+mode=file-scheduled cycles=200000 seconds=7.139 cycles/s=28015
+mode=file-scheduled+profile cycles=200000 seconds=7.025 cycles/s=28469
+ledger mode=file-scheduled+profile busy=24.9% busy_ms=1743.0 idle_ms=5255.2 | of busy: state=51.8% take=4.9% route=17.9% landed=23.7% due=0.0% other=0.0% upkeep=1.7% | wakes=116498 batches=103984 ops=600256 ops/batch=5.8 batch_max=63 sends=600128 flights=12514
+mode=file-strict cycles=19968 seconds=0.757 cycles/s=26366
+mode=file-strict+profile cycles=19968 seconds=0.746 cycles/s=26761
+ledger mode=file-strict+profile busy=28.6% busy_ms=212.8 idle_ms=529.9 | of busy: state=47.8% take=4.8% route=17.6% landed=28.2% due=0.0% other=0.0% upkeep=1.6% | wakes=14472 batches=13214 ops=60160 ops/batch=4.6 batch_max=38 sends=60032 flights=1258
+mode=fanout producers=4 workers=16 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.429 deliveries/s=932045
+mode=fanout+profile producers=4 workers=16 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.437 deliveries/s=915134
+ledger mode=fanout+profile producers=4 workers=16 busy=98.7% busy_ms=428.0 idle_ms=5.7 | of busy: state=59.3% take=0.3% route=40.3% landed=0.0% due=0.0% other=0.0% upkeep=0.0% | wakes=107 batches=107 ops=40092 ops/batch=374.7 batch_max=2048 sends=420499 flights=0
+mode=fanout producers=16 workers=64 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.397 deliveries/s=1006765
+mode=fanout+profile producers=16 workers=64 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.411 deliveries/s=974107
+ledger mode=fanout+profile producers=16 workers=64 busy=97.8% busy_ms=402.0 idle_ms=9.1 | of busy: state=56.9% take=0.4% route=42.7% landed=0.0% due=0.0% other=0.0% upkeep=0.0% | wakes=203 batches=203 ops=40248 ops/batch=198.3 batch_max=2048 sends=421429 flights=0
+envelope=dispatch/delivery bytes=58 encode_ns=18.9
+envelope=waiting/journal bytes=63 encode_ns=21.0
+envelope=assigned bytes=79 encode_ns=21.0
+envelope=notice bytes=43 encode_ns=16.1
+uuidv7 ns=184.3
+
+## run 2
+workers=64 payload=16B runtime_threads=48
+mode=volatile cycles=200000 seconds=0.897 cycles/s=222914
+mode=volatile+profile workers=64 cycles=200000 seconds=0.873 cycles/s=229029
+ledger mode=volatile+profile workers=64 busy=91.7% busy_ms=793.2 idle_ms=71.7 | of busy: state=54.6% take=6.6% route=38.3% landed=0.0% due=0.0% other=0.0% upkeep=0.5% | wakes=35096 batches=35096 ops=600256 ops/batch=17.1 batch_max=64 sends=600128 flights=0
+mode=volatile+profile workers=256 cycles=199936 seconds=0.786 cycles/s=254315
+ledger mode=volatile+profile workers=256 busy=94.6% busy_ms=742.1 idle_ms=42.2 | of busy: state=55.0% take=6.0% route=38.9% landed=0.0% due=0.0% other=0.0% upkeep=0.1% | wakes=5729 batches=5729 ops=600832 ops/batch=104.9 batch_max=256 sends=600320 flights=0
+mode=file-scheduled cycles=200000 seconds=7.076 cycles/s=28263
+mode=file-scheduled+profile cycles=200000 seconds=6.950 cycles/s=28777
+ledger mode=file-scheduled+profile busy=25.2% busy_ms=1745.3 idle_ms=5176.7 | of busy: state=50.6% take=5.0% route=19.3% landed=23.4% due=0.0% other=0.0% upkeep=1.7% | wakes=120813 batches=108300 ops=600256 ops/batch=5.5 batch_max=63 sends=600128 flights=12513
+mode=file-strict cycles=19968 seconds=0.715 cycles/s=27921
+mode=file-strict+profile cycles=19968 seconds=0.697 cycles/s=28656
+ledger mode=file-strict+profile busy=26.9% busy_ms=186.8 idle_ms=506.6 | of busy: state=46.7% take=5.0% route=19.9% landed=26.8% due=0.0% other=0.0% upkeep=1.7% | wakes=14607 batches=13348 ops=60160 ops/batch=4.5 batch_max=32 sends=60032 flights=1259
+mode=fanout producers=4 workers=16 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.385 deliveries/s=1038152
+mode=fanout+profile producers=4 workers=16 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.387 deliveries/s=1034635
+ledger mode=fanout+profile producers=4 workers=16 busy=98.8% busy_ms=384.4 idle_ms=4.8 | of busy: state=56.6% take=0.3% route=43.1% landed=0.0% due=0.0% other=0.0% upkeep=0.0% | wakes=109 batches=109 ops=40132 ops/batch=368.2 batch_max=2048 sends=420507 flights=0
+mode=fanout producers=16 workers=64 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.347 deliveries/s=1154041
+mode=fanout+profile producers=16 workers=64 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.344 deliveries/s=1163196
+ledger mode=fanout+profile producers=16 workers=64 busy=97.8% busy_ms=336.6 idle_ms=7.5 | of busy: state=52.3% take=0.4% route=47.3% landed=0.0% due=0.0% other=0.0% upkeep=0.0% | wakes=200 batches=200 ops=40248 ops/batch=201.2 batch_max=2048 sends=421532 flights=0
+envelope=dispatch/delivery bytes=58 encode_ns=13.2
+envelope=waiting/journal bytes=63 encode_ns=14.2
+envelope=assigned bytes=79 encode_ns=18.3
+envelope=notice bytes=43 encode_ns=12.2
+uuidv7 ns=177.2
+
+## run 3
+workers=64 payload=16B runtime_threads=48
+mode=volatile cycles=200000 seconds=0.949 cycles/s=210663
+mode=volatile+profile workers=64 cycles=200000 seconds=0.856 cycles/s=233529
+ledger mode=volatile+profile workers=64 busy=91.4% busy_ms=774.8 idle_ms=73.1 | of busy: state=55.1% take=6.7% route=37.8% landed=0.0% due=0.0% other=0.0% upkeep=0.5% | wakes=36616 batches=36616 ops=600256 ops/batch=16.4 batch_max=64 sends=600128 flights=0
+mode=volatile+profile workers=256 cycles=199936 seconds=0.807 cycles/s=247792
+ledger mode=volatile+profile workers=256 busy=94.7% busy_ms=762.4 idle_ms=42.4 | of busy: state=54.1% take=5.8% route=39.9% landed=0.0% due=0.0% other=0.0% upkeep=0.1% | wakes=5785 batches=5785 ops=600832 ops/batch=103.9 batch_max=256 sends=600320 flights=0
+mode=file-scheduled cycles=200000 seconds=7.069 cycles/s=28293
+mode=file-scheduled+profile cycles=200000 seconds=7.441 cycles/s=26879
+ledger mode=file-scheduled+profile busy=26.3% busy_ms=1950.5 idle_ms=5461.5 | of busy: state=50.7% take=4.8% route=17.8% landed=25.0% due=0.0% other=0.0% upkeep=1.7% | wakes=118890 batches=106378 ops=600256 ops/batch=5.6 batch_max=63 sends=600128 flights=12512
+mode=file-strict cycles=19968 seconds=0.741 cycles/s=26953
+mode=file-strict+profile cycles=19968 seconds=0.754 cycles/s=26479
+ledger mode=file-strict+profile busy=29.2% busy_ms=218.9 idle_ms=531.7 | of busy: state=45.8% take=4.8% route=19.0% landed=28.7% due=0.0% other=0.0% upkeep=1.6% | wakes=14258 batches=12999 ops=60160 ops/batch=4.6 batch_max=33 sends=60032 flights=1259
+mode=fanout producers=4 workers=16 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.426 deliveries/s=937988
+mode=fanout+profile producers=4 workers=16 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.434 deliveries/s=922061
+ledger mode=fanout+profile producers=4 workers=16 busy=98.8% busy_ms=431.5 idle_ms=5.4 | of busy: state=56.3% take=0.3% route=43.4% landed=0.0% due=0.0% other=0.0% upkeep=0.0% | wakes=108 batches=108 ops=40132 ops/batch=371.6 batch_max=2048 sends=420517 flights=0
+mode=fanout producers=16 workers=64 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.389 deliveries/s=1027453
+mode=fanout+profile producers=16 workers=64 window=64 subscribers=20 follow_ups=20 messages=20000 deliveries=400000 seconds=0.392 deliveries/s=1021662
+ledger mode=fanout+profile producers=16 workers=64 busy=98.1% busy_ms=389.9 idle_ms=7.8 | of busy: state=55.3% take=0.4% route=44.3% landed=0.0% due=0.0% other=0.0% upkeep=0.0% | wakes=199 batches=199 ops=40248 ops/batch=202.3 batch_max=2048 sends=421461 flights=0
+envelope=dispatch/delivery bytes=58 encode_ns=18.8
+envelope=waiting/journal bytes=63 encode_ns=16.5
+envelope=assigned bytes=79 encode_ns=14.3
+envelope=notice bytes=43 encode_ns=11.4
+uuidv7 ns=172.5
+
+## control: HEAD 759e54f with no change (git stash of the four files above), its own examples/bench.rs, one run
+# bench.exe sha256 (first 16 hex): 9d4ffb3e4446a4c4
+mode=volatile cycles=200000 seconds=0.859 cycles/s=232819
+mode=file-scheduled cycles=200000 seconds=6.980 cycles/s=28654
+mode=file-strict cycles=19968 seconds=0.679 cycles/s=29400
+# The file-scheduled figure of bench-2026-11-23.txt (250,815 cycles/s, measured on an uncommitted tree) does not
+# reproduce at HEAD without this change either; the profile change is not the cause. Not investigated here.

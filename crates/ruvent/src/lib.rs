@@ -30,6 +30,7 @@ pub use async_trait::async_trait;
 pub use bytes::Bytes;
 pub use engine::config::{Durability, EngineConfig, Grant, Grants, MemoryConfig, Method, ProducerConfig, StorageConfig};
 pub use engine::ops::{delete_outcome, Assignment, ByeReason, Call, Counters, DeleteFailure, FaultKind, Hello, IdleLane, Outbound, Pressure, Refusal, Role, SessionId, Stats, TypeStat, Welcome};
+pub use engine::profile::{LedgerProfile, LedgerTimes};
 pub use engine::{Closed, Engine, EngineError, Session};
 pub use envelope::{Channel, Digest, Envelope, EventId, Kind, ProducerId, WorkKey, WorkerId, SERVER_TYPE};
 pub use journal::{

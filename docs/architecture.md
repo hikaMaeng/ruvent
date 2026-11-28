@@ -58,6 +58,11 @@ tokio 태스크 하나가 장부를 쥐고 `mpsc` + `recv_many`로 연산을 받
 * **시각.** 누적 가동 시각(ms)이다. 로그의 마지막 묶음에서 이어 가고 정지 시간은 세지 않는다.
 * **장애.** 로그 쓰기, 체크포인트 쓰기, 본문 읽기(CRC 불일치 포함)가 실패하면 엔진은 멈추고
   `Engine::stopped()`가 사유와 함께 끝난다.
+* **장부 시간 계측.** `EngineConfig::profile`(기본 끔)을 켜면 장부 태스크가 자기 시간을 나눠 센다
+  ([engine/profile.rs](../crates/ruvent/src/engine/profile.rs)). 나누는 칸은 `select!` 대기(`idle`), 받은 묶음의 상태 적용(`state`),
+  `State::take`(`take`), 그 묶음의 송신 분배(`route`), 로그 착지(`landed`), 기한(`due`), 본문 읽기·체크포인트·잡일(`other`),
+  매 깨어남 뒤의 뒷정리(`upkeep`)다. 깨어남·묶음·연산·송신·비행 수도 센다. 값은 늘기만 하는 원자 카운터이고,
+  `Engine::ledger_profile()`로 두 번 읽어 차이를 본다. 타이머는 없다. 끄면 시계를 읽지 않는다.
 
 ## 엔벨롭 ([crates/ruvent/src/envelope](../crates/ruvent/src/envelope/mod.rs))
 

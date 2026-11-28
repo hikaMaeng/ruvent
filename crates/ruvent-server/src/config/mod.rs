@@ -308,6 +308,8 @@ impl Config {
             max_follow_ups: engine.max_follow_ups.unwrap_or(defaults.max_follow_ups),
             memory,
             stats_top: engine.stats_top.unwrap_or(defaults.stats_top),
+            // The server has no way to read the counters out yet (`Engine::ledger_profile`).
+            profile: defaults.profile,
             storage,
         })
     }
