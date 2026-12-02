@@ -1,0 +1,23 @@
+[package]
+name = "ruvent-graph"
+description = "Continuation-driven node graphs over ruvent events"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ruvent-contract.workspace = true
+ruvent-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+
+[dev-dependencies]
+ruvent.workspace = true
+ruvent-client = { workspace = true, features = ["local"] }
+ruvent-server = { path = "../ruvent-server" }

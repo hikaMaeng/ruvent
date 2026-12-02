@@ -30,14 +30,14 @@ pub mod profile;
 pub mod state;
 mod storage;
 
-use crate::envelope::EventId as Unwritten;
-use crate::journal::{Batch, Journal, Record, Recovered, Spool, Written};
+use crate::envelope::{Envelope, EventId, WorkerId};
+use crate::journal::{Batch, Journal, Record, Recovered, Spool, Spooled, Written};
 use crate::snapshot::{Collector, SnapshotStats};
 use bytes::Bytes;
 use config::EngineConfig;
 use ops::{Call, Hello, Outbound, Pressure, SessionId};
 use profile::LedgerProfile;
-use state::{Effects, IdSource, State, Warm, V7};
+use state::{Effects, IdSource, ReceivedCall, State, Warm, V7};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -59,22 +59,12 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// The engine is gone; nothing was sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Closed;
+pub use ruvent_contract::Closed;
 
-impl fmt::Display for Closed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the engine is closed")
-    }
-}
-
-impl std::error::Error for Closed {}
-
-pub(crate) enum Op {
-    Open { session: SessionId, hello: Hello, out: mpsc::Sender<Outbound> },
-    Close { session: SessionId, unwritten: Vec<Unwritten> },
-    Call { session: SessionId, call: Call },
+enum Op {
+    Open { session: SessionId, hello: Hello, out: mpsc::Sender<Outbound>, max_body: usize },
+    Close { session: SessionId, unwritten: Vec<EventId> },
+    Call { session: SessionId, call: ReceivedCall },
     Drain,
     Shutdown { done: oneshot::Sender<()> },
 }
@@ -122,6 +112,13 @@ pub struct Session {
 impl Session {
     /// Hands a call to the engine. Waits only while the engine's inbox is full.
     pub async fn call(&self, call: Call) -> Result<(), Closed> {
+        self.ops.send(Op::Call { session: self.id, call: ReceivedCall::Call(call) }).await.map_err(|_| Closed)
+    }
+
+    /// Completes an assignment with follow-up bodies received to disk. Each
+    /// spool handle names the position of an empty claimable follow-up.
+    pub async fn complete_spooled(&self, seq: u64, id: EventId, worker: WorkerId, follow_ups: Vec<Envelope>, spooled: Vec<(u32, Spooled)>) -> Result<(), Closed> {
+        let call = ReceivedCall::CompleteSpooled { seq, id, worker, follow_ups, spooled };
         self.ops.send(Op::Call { session: self.id, call }).await.map_err(|_| Closed)
     }
 
@@ -130,7 +127,7 @@ impl Session {
     /// to waiting at once (2.4). Assignments the engine still held for the
     /// connection (waiting for the disk or a payload read) count as unwritten
     /// on their own.
-    pub async fn close(mut self, unwritten: Vec<Unwritten>) {
+    pub async fn close(mut self, unwritten: Vec<EventId>) {
         self.closed = true;
         let _ = self.ops.send(Op::Close { session: self.id, unwritten }).await;
     }
@@ -266,9 +263,15 @@ impl Engine {
 
     /// Opens a connection. Its first message is `Welcome`, or `Bye`.
     pub async fn open(&self, hello: Hello) -> Result<(Session, mpsc::Receiver<Outbound>), Closed> {
+        self.open_with_body_limit(hello, usize::MAX).await
+    }
+
+    /// Opens a connection whose candidate listings and explicit claims must
+    /// fit the transport's payload limit. An event at the limit fits.
+    pub async fn open_with_body_limit(&self, hello: Hello, max_body: usize) -> Result<(Session, mpsc::Receiver<Outbound>), Closed> {
         let session = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (out, rx) = mpsc::channel(self.outbound);
-        self.ops.send(Op::Open { session, hello, out }).await.map_err(|_| Closed)?;
+        self.ops.send(Op::Open { session, hello, out, max_body }).await.map_err(|_| Closed)?;
         Ok((Session { id: session, ops: self.ops.clone(), closed: false }, rx))
     }
 
@@ -325,7 +328,7 @@ impl Engine {
     /// at the high watermark.
     ///
     /// When it says yes, read the body through [`Engine::spool`] and hand the
-    /// [`crate::journal::Spooled`] with the completion (`Call::Complete::spooled`).
+    /// [`crate::journal::Spooled`] with the completion through [`Session::complete_spooled`].
     /// Always `false` without a spool (no segment log).
     pub fn body_to_disk(&self, len: u64) -> bool {
         if self.spool.is_none() {
@@ -454,7 +457,7 @@ struct Conn {
 }
 
 /// The event ids of the assignments in held sends: never written to the socket.
-fn unwritten(held: VecDeque<Held>) -> Vec<Unwritten> {
+fn unwritten(held: VecDeque<Held>) -> Vec<EventId> {
     held.into_iter()
         .filter_map(|held| match held.message {
             Some(Outbound::Assign(assignment)) | Some(Outbound::Claimed { assignment, .. }) => Some(assignment.event.id),
@@ -643,15 +646,15 @@ impl Core {
         self.begin();
         for op in batch.drain(..) {
             match op {
-                Op::Open { session, hello, out } => {
+                Op::Open { session, hello, out, max_body } => {
                     self.conns.insert(session, Conn { out });
-                    self.state.open(session, hello);
+                    self.state.open_with_body_limit(session, hello, max_body);
                 }
                 Op::Close { session, mut unwritten } => {
                     unwritten.extend(self.forget(session));
                     self.state.close(session, &unwritten);
                 }
-                Op::Call { session, call } => self.state.call(session, call),
+                Op::Call { session, call } => self.state.receive(session, call),
                 Op::Drain => self.state.start_drain(),
                 Op::Shutdown { done } => self.shutdown.push(done),
             }
@@ -678,7 +681,7 @@ impl Core {
 
     /// Drops a connection's ends and held sends; returns the event ids of the
     /// assignments it never got.
-    fn forget(&mut self, session: SessionId) -> Vec<Unwritten> {
+    fn forget(&mut self, session: SessionId) -> Vec<EventId> {
         self.conns.remove(&session);
         self.held.remove(&session).map(unwritten).unwrap_or_default()
     }

@@ -27,14 +27,17 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 | format | `cargo fmt --check` | 포맷 차이 |
 | lint | `cargo clippy --workspace --all-targets -D warnings` | 경고 전부. 워크스페이스 린트(`unsafe` 금지, await를 넘는 잠금, 라이브러리의 터미널 출력 등) 포함 |
 | api docs | `cargo doc --workspace` + `RUSTDOCFLAGS=-D warnings` | 깨진 문서 링크 |
+| tcp libraries | `check --no-default-features --lib` | 엔진 없이 빌드하는 SDK·프록시·그래프 |
+| contract | `-p ruvent-contract` | 공통 엔벨롭의 바이트 형식과 코덱 속성 |
 | static | `-p ruvent --test static` | 아래 정적 수준 |
-| state machine | `-p ruvent --lib` | 엔벨롭·저널·이름표·상태 기계 단위와 속성 테스트 |
+| state machine | `-p ruvent --lib` | 저널·이름표·상태 기계 단위와 속성 테스트 |
 | runtime | `-p ruvent --test runtime` | 엔진 태스크 |
 | acceptance | `-p ruvent --test acceptance` | 사용자 원문 인수 |
 | protocol | `-p ruvent-protocol` | 와이어 형식 |
 | server | `-p ruvent-server` | 실제 TCP 서버 |
 | client SDK | `-p ruvent-client` | 서버 목록, 재접속, 생산자, 워커 창 규칙 |
 | proxy | `-p ruvent-proxy` | 프록시 골조: 구독 장부와 health 단위, 팬아웃(SDK `Local`), 실제 이벤트 서버(서버 2대, 상향 상실, UUIDv7이 아닌 채널)에 붙인 인수 |
+| graph | `-p ruvent-graph` | 노드별 입력·본체·출력 전이, 합류 경합, 안정적인 전송 ID와 TCP 후속 등록 |
 
 ## 수준
 
@@ -60,6 +63,7 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 | 코어는 JSON을 모른다(payload를 해석하지 않는다) | `the_core_knows_no_json` |
 | 코어의 벽시계는 스냅샷 파일 이름 한 곳뿐이다 | `the_wall_clock_is_read_once_in_the_core` |
 | 서버에 이벤트 정책(시도 상한, dead letter, 격리, 만료, 순서, 정지, 리액션 표, 트랜잭션 키, 보존)이 없다(계획 9.15) | `the_server_keeps_no_event_policy` |
+| TCP 전용 SDK·프록시·그래프와 계약·프로토콜의 일반 의존성에 엔진이 없어야 한다 | `tcp_packages_build_without_the_engine` |
 | 코어 의존성은 선언된 목록이고 모든 크레이트가 워크스페이스 린트를 쓴다 | `runtime_dependencies_are_the_declared_set` |
 | 소스와 문서는 제어 문자 없는 UTF-8이다 | `source_files_are_plain_utf8_text`, `documents_are_plain_utf8_text` |
 | 모든 크레이트에 README가 있고 루트 README가 링크한다 | `every_crate_is_documented_and_linked` |
@@ -71,7 +75,7 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 
 | 보장 | 테스트 |
 | --- | --- |
-| 정확히 하나의 착수, 배정·착수·배달은 한 스텝 | `of_many_workers_racing_for_one_event_exactly_one_takes_it`, `an_assignment_carries_the_whole_event_and_the_worker_uuid`, `an_open_window_takes_work_as_it_arrives_without_a_request_per_event` |
+| 단일 착수, 구판 창 배정의 착수와 전달 | `of_many_workers_racing_for_one_event_exactly_one_takes_it`, `an_assignment_carries_the_whole_event_and_the_worker_uuid`, `an_open_window_takes_work_as_it_arrives_without_a_request_per_event` |
 | 논리 id는 회수해도 그대로, 시도는 표지로 가른다(2.1) | `a_lease_that_runs_out_reclaims_under_the_same_id_and_closes_the_window`, `registration_claim_and_completion_are_idempotent_and_a_reclaimed_event_keeps_its_id`, `a_lease_end_wakes_the_engine_without_any_registration` |
 | 순번은 u64, 세대는 기동 때만 오른다(2.1, B20) | `work_keys_are_u64_past_the_u32_range`, `a_restart_restores_claims_with_lease_and_worker_and_counts_no_failure` |
 | 생산자 순번: 재전송은 버리고 빈자리는 닫는다(2.3) | `a_retransmitted_sequence_is_dropped_and_a_gap_closes_the_connection`, `the_producer_table_survives_a_restart_and_resume_is_the_last_journaled_sequence`, `an_acknowledged_sequence_survives_a_crash_and_resume_says_so` |
@@ -82,14 +86,14 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 | 창은 절댓값, 등록순 순환, `more`·`Pending`, 바이트 진행 규칙(2.4) | `a_window_receives_assignments_round_robin_in_join_order`, `a_full_window_gets_more_on_the_last_assignment_and_pending_once_per_window`, `a_window_of_zero_refuses_and_a_join_holding_nothing_takes_one_event_over_its_byte_bound`, `types_are_lanes_and_an_unsupported_type_does_not_block_the_rest` |
 | lease는 배정 시점부터, 회수 때 창을 닫는다, 회수 전 완료는 수락(2.4) | `a_lease_that_runs_out_reclaims_under_the_same_id_and_closes_the_window`, `a_late_completion_before_the_reclaim_is_accepted_and_after_it_is_dropped` |
 | 연결이 닫히면: 못 쓴 배정은 즉시 대기로, 다 쓴 배정은 재접속 유예로(2.4, S20, M8-2) | `a_closed_connection_returns_unwritten_assignments_at_once_and_pulls_written_ones_to_the_grace`, `a_closing_connection_gives_back_unwritten_assignments_at_once` |
-| `Extend`는 참여를 옮긴다, 재기동은 착수를 그대로 둔다(2.4, M8-6) | `extend_moves_the_attempt_to_the_extending_connections_join`, `a_restart_restores_claims_with_lease_and_worker_and_counts_no_failure`, `a_restart_keeps_waiting_order_and_claims_and_accepts_the_original_workers_completion` |
+| `Extend`는 참여를 옮긴다, 재기동은 착수를 그대로 둔다(2.4, M8-6) | `extend_moves_the_attempt_to_the_extending_connections_join`, `moving_a_live_claim_refills_the_source_and_charges_bytes_to_the_target`, `a_restart_restores_claims_with_lease_and_worker_and_counts_no_failure`, `a_restart_keeps_waiting_order_and_claims_and_accepts_the_original_workers_completion` |
 | `Release{지연, 실패}`와 실패 횟수(이벤트 탓만 센다, 서버는 세기만 한다)(2.4, 9.15, M8-12) | `release_keeps_or_raises_the_failure_count_and_a_delay_hides_the_event`, `failures_keep_counting_and_the_server_never_acts_on_them` |
 | `not_before`(재기동 뒤 남은 시간)(2.4, M8-11) | `not_before_hides_an_event_until_its_time_and_the_wheel_wakes_for_it`, `a_restart_keeps_the_remaining_time_of_not_before` |
 | 명시 착수 | `an_explicit_claim_takes_a_waiting_event_and_refuses_claimed_delayed_or_missing_ones`, `a_claim_carries_the_attempt_and_the_time_out_the_worker_chose_and_completion_removes_it` |
 | 완료와 후속은 한 스텝(0.3, 2.1) | `a_completion_registers_its_follow_ups_in_the_same_step`, `a_completion_with_more_follow_ups_than_allowed_is_refused`, `a_failure_is_a_completion_and_what_follows_is_new_events_the_worker_chose` |
 | Strict 커밋 가시성: 배정·통지·backlog·명시 착수(2.7, M8-3) | `under_strict_nothing_uncommitted_is_assigned_noticed_backlogged_or_claimed`, `under_strict_nothing_uncommitted_is_visible_while_the_disk_is_held`, `under_scheduled_visibility_does_not_wait_for_the_disk`, `under_strict_one_connection_receives_in_processing_order`, `a_claim_does_not_wait_for_the_disk_even_under_strict` |
 | 메모리 회계와 고수위: 캐시된 본문만 내리고 아무도 멈추지 않는다(2.6, 9.15) | `a_full_server_refuses_nothing_and_holds_up_no_producer` |
-| 발송은 등록 순간의 구독자에게, 채널은 UUIDv7만, 발송 포함 참여(2.4, 2.8, 4장, 9.14) | `dispatch_reaches_exactly_the_subscribers_at_the_moment_it_is_registered`, `a_channel_that_is_not_a_uuidv7_is_refused_everywhere`, `a_dispatch_join_receives_the_channels_dispatch_events`, `subscriptions_take_effect_in_processing_order_within_a_batch`, `a_dispatch_event_goes_to_whoever_is_connected_at_that_moment_and_is_gone` |
+| 발송은 등록 순간의 구독자에게, 채널은 UUIDv7만, 발송 포함 참여(2.4, 2.8, 4장, 9.14) | `dispatch_reaches_exactly_the_subscribers_at_the_moment_it_is_registered`, `a_channel_that_is_not_a_uuidv7_is_refused_everywhere`, `a_dispatch_join_receives_the_channels_dispatch_events`, `replacing_one_dispatch_join_preserves_the_other_join_on_the_same_connection`, `subscriptions_take_effect_in_processing_order_within_a_batch`, `a_dispatch_event_goes_to_whoever_is_connected_at_that_moment_and_is_gone` |
 | 한 접속이 멈춰도 다른 접속은 진행 | `a_connection_that_does_not_read_is_cut_off_and_the_others_carry_on`, `a_slow_member_is_detached_and_nobody_else_is` |
 | 프록시 골조: 모든 서버에 서버별 상향, 조용히 끊긴 상향은 준비 상태에 정상으로 남지 않음, 구성원 구독의 효력 시점, UUIDv7이 아닌 채널의 거절(4장, 9.14, M8-8 준비 상태) | `a_fanout_on_two_servers_hands_members_what_either_dispatches`, `an_upstream_that_goes_away_shows_in_health`, `the_subscription_rule_holds_through_a_real_event_server`, `a_channel_that_is_not_a_uuid_v7_is_refused_through_a_real_event_server`, `each_request_is_answered_on_its_own_channel_in_order` |
 | 삭제는 대기 중일 때만, 결과 통지는 정확히 한 건 | `deleting_a_waiting_event_succeeds_once_and_a_claimed_or_missing_one_fails_with_one_notice`, `deletion_removes_only_a_waiting_event_and_always_announces_its_outcome` |
@@ -130,7 +134,8 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 | 레코드 종류별 규칙 | `layouts_refuse_what_they_must_not_carry`, `not_before_is_claimable_only`, `the_decoder_refuses_forbidden_combinations_reserved_bits_and_leftovers`, `every_envelope_round_trips_through_every_layout_that_accepts_it`, `arbitrary_bytes_never_panic_the_decoder` |
 | 실패 횟수 포화, id | `failures_saturate_at_65535`, `ids_are_uuids_and_nil_means_unassigned` |
 | 이름표 | `equal_texts_share_one_handle`, `one_off_names_do_not_grow_the_dictionary_without_bound`, `a_name_held_elsewhere_survives_a_sweep` |
-| 저널 형식 4(레코드 집합, 세그먼트 컨테이너, 체크포인트 파일, 스트리밍 복구) | `every_record_kind_survives_a_reopen_and_payloads_stay_on_disk`, `a_claim_removed_in_the_same_frame_is_not_written_and_keeps_its_serial`, `a_second_engine_cannot_open_a_log_in_use`, `a_single_file_or_older_journal_is_refused_and_left_byte_for_byte`, `a_torn_last_frame_is_cut_and_everything_before_it_recovered`, `damage_in_the_middle_of_the_log_stops_recovery_instead_of_cutting_it`, `a_completion_frame_cut_at_any_byte_recovers_all_or_nothing`, `segments_roll_at_their_size_and_each_decodes_on_its_own`, `recovery_reads_the_checkpoint_and_the_tail_from_its_start`, `an_unfinished_checkpoint_is_ignored_and_the_previous_one_read`, `a_damaged_checkpoint_stops_recovery` |
+| 저널 형식 7(레코드 집합, 세그먼트 컨테이너, 체크포인트 파일, 스트리밍 복구) | `every_record_kind_survives_a_reopen_and_payloads_stay_on_disk`, `a_claim_removed_in_the_same_frame_is_not_written_and_keeps_its_serial`, `a_second_engine_cannot_open_a_log_in_use`, `a_single_file_or_older_journal_is_refused_and_left_byte_for_byte`, `a_torn_last_frame_is_cut_and_everything_before_it_recovered`, `damage_in_the_middle_of_the_log_stops_recovery_instead_of_cutting_it`, `a_completion_frame_cut_at_any_byte_recovers_all_or_nothing`, `segments_roll_at_their_size_and_each_decodes_on_its_own`, `recovery_reads_the_checkpoint_and_the_tail_from_its_start`, `an_unfinished_checkpoint_is_ignored_and_the_previous_one_read`, `a_damaged_checkpoint_stops_recovery` |
+| 분리 전 엔진이 기록한 저널 7·스냅샷 2를 읽고 같은 바이트로 쓰기 | `journal_v7_reads_and_writes_the_pre_split_registration`, `snapshot_v2_reads_and_writes_the_pre_split_events` |
 | 운영 스냅샷 | `a_snapshot_file_holds_both_kinds_and_reads_back`, `the_configuration_picks_types_on_every_channel`, `chosen_types_are_collected_into_snapshot_files` |
 | 구독·대기분 | `the_backlog_comes_in_pages_in_work_key_order`, `the_subscription_marker_precedes_the_answer` |
 | 엔진 태스크 | `the_operations_work_through_the_in_process_client`, `after_shutdown_calls_fail_as_closed`, `the_ledger_profile_counts_only_when_asked` |
@@ -164,7 +169,7 @@ wire v3(2.11): 레코드 = `[tag][head_len][body_len][head][body]`, 바깥 프�
 | --- | --- |
 | 고정 바이트 | `a_hello_record_has_these_exact_bytes`, `a_register_carries_its_channel_inline_and_its_payload_as_the_body_with_no_names` |
 | 왕복(2.11의 모든 레코드, 속성 시험) | `every_call_and_every_server_message_round_trips`, `arbitrary_calls_round_trip`, `an_engine_welcome_is_sent_with_this_version_and_the_encoders_features` |
-| `Complete` 뒤 `FollowUp` 잇기 | `a_completion_is_handed_over_only_when_its_last_follow_up_arrived` |
+| `Complete` 뒤 `FollowUp` 잇기 | `a_completion_is_handed_over_only_when_its_last_follow_up_arrived`, `a_streamed_follow_up_checks_its_length_and_position` |
 | `Assign`의 남은 lease(쓰기 시작 순간) | `an_assignment_carries_the_lease_left_at_the_moment_it_is_written` |
 | 거절 | `a_record_from_the_wrong_direction_or_out_of_place_is_refused`, `unknown_tags_leftover_bytes_bodies_on_bodiless_records_and_forbidden_heads_are_refused`, `arbitrary_bytes_never_panic_the_decoder` |
 | 거절된 메시지는 사전 정의도 남기지 않음 | `a_refused_message_writes_nothing` |
@@ -187,7 +192,7 @@ wire v3(2.11): 레코드 = `[tag][head_len][body_len][head][body]`, 바깥 프�
 | nonce 같음·다름(`superseded`, M8-7) | `the_same_nonce_reconnects_quietly_and_another_nonce_supersedes` |
 | 창 배정과 완료(2.4) | `a_window_takes_work_up_to_its_size_and_a_completion_frees_a_slot` |
 | 큰 본문 직접 수신 | `a_large_body_arrives_whole` |
-| 작업 연결 흘려 읽기(2.6 4·5번, B15) | `a_work_connection_streams_follow_up_bodies_to_disk_under_pressure` |
+| 작업 연결 흘려 읽기(2.6 4·5번, B15) | `a_work_connection_streams_follow_up_bodies_to_disk_under_pressure`, `an_interrupted_streamed_completion_can_be_retried_on_reconnect`, `mixed_follow_ups_deliver_dispatch_and_recover_claimable_under_pressure` |
 | 관찰 연결 바이트 상한 → `Bye{slow}`(S7) | `an_observer_that_does_not_read_is_sent_bye_slow` |
 | drain 중 송신: 최종 확인을 놓친 연결 0(M8-5, B22) | `draining_while_producers_send_misses_no_final_acknowledgement` |
 | 착수 중 정상 재시작 뒤 같은 워커 uuid의 완료(M8-6, 원시 연결, 닫지 않는 피어 포함) | `a_claim_survives_a_graceful_restart_and_completes_under_its_worker_uuid` |
@@ -211,10 +216,10 @@ wire v3(2.11): 레코드 = `[tag][head_len][body_len][head][body]`, 바깥 프�
 | 재접속 백오프: 지수 + full jitter, `draining`도 같은 상한(S20) | `back_off_grows_to_its_cap_with_full_jitter` |
 | 재시도 예산(S9) | `retries_are_bounded_by_a_fraction_of_ordinary_sends` |
 | 기본 선택기(B19, B26) | `the_default_selector_prefers_fewer_unacknowledged_bytes` |
-| 서버 사이 창: 불변식과 둘 곳 없는 슬롯 | `slots_with_no_place_go_to_the_smallest_connected_window_and_never_exceed_p` |
-| 서버 사이 창: 규칙 하나(굶는 서버, 한가한 창, 끝난 서버의 2 차이) | `a_starving_server_takes_one_slot_from_the_largest_idle_window`, `a_run_end_moves_a_slot_only_when_the_ender_is_two_above_the_receiver` |
-| 서버 사이 창: 포화와 P < S | `saturation_evens_the_windows_to_within_one_and_holds_the_invariant`, `p_below_s_reaches_a_zero_window_server_as_soon_as_a_slot_goes_idle` |
-| 서버 사이 창: 끊긴 서버, 셈 어긋남, 엇갈림, 종료 | `a_disconnected_server_keeps_what_its_runs_hold_and_frees_the_rest`, `a_pending_with_a_known_idle_window_says_the_value_again`, `an_assignment_past_the_window_overflows_and_a_closed_book_opens_nothing` |
+| 구판 창 배분기: 불변식과 둘 곳 없는 슬롯 | `slots_with_no_place_go_to_the_smallest_connected_window_and_never_exceed_p` |
+| 구판 창 배분기: 규칙 하나(굶는 서버, 한가한 창, 끝난 서버의 2 차이) | `a_starving_server_takes_one_slot_from_the_largest_idle_window`, `a_run_end_moves_a_slot_only_when_the_ender_is_two_above_the_receiver` |
+| 구판 창 배분기: 포화와 P < S | `saturation_evens_the_windows_to_within_one_and_holds_the_invariant`, `p_below_s_reaches_a_zero_window_server_as_soon_as_a_slot_goes_idle` |
+| 구판 창 배분기: 끊긴 서버, 셈 어긋남, 엇갈림, 종료 | `a_disconnected_server_keeps_what_its_runs_hold_and_frees_the_rest`, `a_pending_with_a_known_idle_window_says_the_value_again`, `an_assignment_past_the_window_overflows_and_a_closed_book_opens_nothing` |
 
 ### 생산자 (`tests/producer.rs`)
 
@@ -233,12 +238,12 @@ wire v3(2.11): 레코드 = `[tag][head_len][body_len][head][body]`, 바깥 프�
 
 | 영역 | 테스트 |
 | --- | --- |
-| 서버 2·4대 90/10 편중: P 초과 실행 0, 바쁜 서버 창 ≥ 1, 중복 실행 0(M1) | `skewed_load_over_two_and_four_servers_never_runs_past_p_and_keeps_every_busy_window_open` |
+| 2·4개 서버에 부하가 몰려도 슬롯 상한을 지키고 준비된 모든 서버의 일을 처리 | `skewed_load_uses_all_slots_and_every_ready_server_gets_a_turn` |
 | P < S, 간헐 유입(M1) | `workers_with_fewer_slots_than_servers_reach_every_server` |
 | 강제 종료된 워커의 일이 재접속 유예 안에 재배정(M8-2, TCP) | `a_killed_worker_is_reassigned_within_the_reconnect_grace` |
 | 서버 정상 재시작 중 착수 유지: 재배정 0, 실패 횟수 변화 0(M8-6) | `a_graceful_restart_keeps_the_run_claimed_and_counts_nothing` |
 | 하류 장애 "나중에 다시"는 실패로 세지 않고, "이벤트 탓"은 세며 한도는 핸들러가 정한다(M8-12, B23, 9.15) | `the_retry_limit_is_the_workers_the_server_only_counts_failures` |
-| 종료 절차: 창 0 → 유예 → 반환(실패 아님) | `shutdown_closes_the_windows_and_gives_back_what_outlives_the_grace` |
+| 새 착수 중단 후 종료 유예, 남은 실행 반환 | `shutdown_closes_the_windows_and_gives_back_what_outlives_the_grace` |
 | 실행 중 방출은 완료보다 먼저(2.2) | `a_dispatch_emitted_while_running_comes_before_the_completions_follow_up` |
 
 ## 프록시 (`crates/ruvent-proxy/`)
@@ -282,3 +287,45 @@ wire v3(2.11): 레코드 = `[tag][head_len][body_len][head][body]`, 바깥 프�
 FIN 없는 조용한 끊김(M8-8)은 프로세스 안에서 만들 수 없다. 사용자 공간의 중계는 커널이 keepalive에 답하므로 끊김으로
 보이지 않는다. 그 감지는 SDK가 모든 상향 소켓에 거는 커널 keepalive(S13)의 몫이고, 인수 테스트는 서버가 연결을 끝내는
 경우로 준비 상태 반영을 판정한다.
+
+## 노드 그래프
+
+| 계약 | 검사 |
+| --- | --- |
+| 분기와 역순 합류, 경합 판정, 상태 복원 | `continuation_fanout_reverse_join_restart_and_replay` |
+| 출력 목록 전체 검증과 요청별 ID | `output_validation_is_atomic_and_run_ids_namespace_events` |
+| 같은 목적지의 다중 전달과 중복 제거 | `one_output_sends_two_distinct_messages_to_the_same_inbox` |
+| 자기 발행 상한과 JSON null 결과 복원 | `self_delivery_consumes_activation_budget_and_null_stop_survives_storage` |
+| 철회 도착과 이전 판정 폐기 | `accepting_a_withdrawal_invalidates_a_prepared_decision_across_storage_restore` |
+| 게이트가 읽지 않는 메시지가 도착해도 기존 판정 적용 | `unrelated_deliveries_cannot_invalidate_a_scoped_input_decision` |
+| 게이트가 읽는 철회가 도착하면 기존 판정 폐기 | `observed_withdrawals_invalidate_a_scoped_input_decision` |
+| 읽기 전용 기동과 명시적 재검사 | `read_only_rechecks_require_an_explicit_progress_decision` |
+| 전송 봉투와 완료 목록 사전 검증 | `codec_checks_shape_and_preflights_the_whole_batch` |
+| 실제 TCP 연결의 부모 완료와 후속 영수증 재생 | `tcp_complete_replays_the_committed_fan_out_and_joins_once` |
+| 잘못된 후속 묶음 전체 거부와 실패 이벤트 | `invalid_batch_completes_into_a_claimable_dead_letter_without_partially_emitting` |
+
+## 워커가 선택한 이벤트의 착수
+
+| 조건 | 시험 |
+| --- | --- |
+| 여러 채널의 조회 순서, 디스크에만 있는 본문 크기, 페이지 상한 | `candidate_pages_merge_selected_lanes_and_report_uncached_lengths_without_claiming`, `candidates_stop_at_the_wire_limit_even_if_the_server_page_is_larger` |
+| 참여 번호와 착수 권한 | `a_candidate_page_needs_its_own_join_the_claim_grant_and_a_positive_limit` |
+| 두 워커가 같은 후보를 조회한 뒤 한쪽만 착수 | `competing_workers_can_discover_the_same_event_but_only_one_claim_starts_a_lease` |
+| 등록·지연 반환·재접속 신호와 Strict 커밋 | `pending_rearms_for_new_work_delayed_releases_and_reconnecting_workers`, `strict_candidates_wake_only_when_the_registration_lands` |
+| ID가 재사용돼도 옛 조회 결과로 새 등록 건을 착수하지 않음 | `claiming_a_candidate_checks_the_join_and_the_exact_registration_after_id_reuse` |
+| TCP에서 후보 조회 후 선택한 등록 건만 착수 | `a_zero_window_join_lists_waiting_metadata_then_claims_the_selected_registration` |
+| 양쪽의 기능 협상, 응답 크기 검사 | `work_pull_requires_both_hello_and_welcome_to_offer_it`, `work_pull_checks_negotiation_and_bounds_the_reply_before_reading_heads` |
+| 구판 서버 자동 배정은 호환 모듈 안에만 두고 SDK 워커는 창을 열지 않음 | `the_worker_pull_path_does_not_open_windows_or_push_assignments` |
+| 송신 예산이 본문 한 건보다 작아도 두 착수 응답을 순서대로 송신 | `a_pull_claim_that_exceeds_the_budget_waits_for_its_write_before_accepting_another_reply`, `two_large_concurrent_pull_claims_progress_with_a_small_socket_queue_budget` |
+| 작업 키가 달라졌을 때 활성 핸들러와 새 후보의 수명 | `a_late_offer_for_an_active_id_survives_its_handler_and_does_not_block_other_work` |
+| 조회 중 신호가 오면 마지막 페이지 뒤 처음부터 다시 조회 | `pending_during_a_page_rescans_the_head_once_after_the_last_cursor` |
+| 착수 전에 본문 크기와 실행 자리를 계산하고 큰 작업 한 건 허용 | `the_byte_budget_is_reserved_before_claiming_and_a_single_oversize_job_can_run` |
+| 지원 기능이 없는 서버에서 착수 전 명시적 거부 | `an_unnegotiated_pull_feature_refuses_the_worker_before_it_claims` |
+| 한 서버의 조회 송신이 지연돼도 다른 서버 실행, 실패한 착수 송신 후 재접속 | `a_blocked_candidate_write_and_a_failed_claim_do_not_stall_the_worker` |
+| 실제 TCP에서 두 SDK 워커가 동시에 경합한 뒤 패자도 다음 일을 처리 | `competing_tcp_workers_run_the_winning_claim_once_and_the_loser_can_take_the_next_job` |
+| 착수 응답을 전송하는 동안 작은 dispatch가 들어와도 연결 유지, dispatch 예산만 초과하면 기존 Slow 적용 | `a_small_dispatch_can_follow_an_inflight_pull_claim_without_a_slow_disconnect` |
+| 비정상 페이지는 재접속 후 처리하고, 권한 거부는 서비스에 보고하며 같은 연결의 다른 서비스는 계속 실행 | `an_invalid_page_or_unexpected_query_refusal_reconnects_and_processes_the_waiting_job`, `a_forbidden_query_is_visible_and_other_services_keep_working_on_the_same_connection` |
+| 복구한 본문이 새 TCP 상한보다 크면 점유하지 않고 뒤의 정상 작업을 착수 | `a_listener_with_a_smaller_body_limit_skips_oversized_recovered_work` |
+| 다른 서비스가 실행 중인 ID를 재사용해도 별개의 작업부터 처리 | `an_id_reused_by_another_service_waits_for_the_old_handler_while_other_ids_run` |
+| 연결별로 착수 가능한 본문만 조회하며 초과 본문은 두 착수 경로 모두 점유 전에 거부 | `a_connection_body_limit_skips_large_candidates_and_refuses_both_claims_before_occupancy` |
+| 동일 서버에서 다른 서비스의 미확인 착수와 재접속 후 핸들러를 보호하고 별도 서버의 같은 ID는 허용 | `cross_service_conflicts_include_unconfirmed_claims_and_surviving_runs_only_on_the_same_server` |

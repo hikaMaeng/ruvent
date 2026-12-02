@@ -34,8 +34,8 @@
 //! is what gives that member its own confirmation.
 
 use super::SubscribeError;
-use ruvent::{Channel, Refusal};
 use ruvent_client::servers::Server;
+use ruvent_contract::{Channel, Refusal};
 use std::collections::{HashMap, HashSet};
 
 /// One attached member, numbered by the hub.

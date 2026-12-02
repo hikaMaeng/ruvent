@@ -5,8 +5,12 @@
 #![allow(dead_code)]
 
 use parking_lot::Mutex;
-use ruvent::{async_trait, Bytes, Call, Channel, Client, Engine, EngineConfig, Envelope, Hello, Inbox, Incoming, Link, Methods, Outbound, Role};
-use ruvent_proxy::{Connector, Local, Servers, Upstream};
+#[cfg(feature = "local")]
+use ruvent::EngineConfig;
+use ruvent::{async_trait, Bytes, Call, Channel, Client, Engine, Envelope, Hello, Inbox, Incoming, Link, Methods, Outbound, Role};
+use ruvent_proxy::Connector;
+#[cfg(feature = "local")]
+use ruvent_proxy::{Local, Servers, Upstream};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -56,6 +60,7 @@ pub async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 /// Engines in this process under the names `s0`, `s1`, …, and the list naming them.
+#[cfg(feature = "local")]
 pub async fn engines(count: usize) -> (Vec<Engine>, Arc<Local>, Servers) {
     let local = Arc::new(Local::new());
     let mut engines = Vec::new();
@@ -70,6 +75,7 @@ pub async fn engines(count: usize) -> (Vec<Engine>, Arc<Local>, Servers) {
 }
 
 /// One engine and the upstream that reaches it, under credential `proxy`.
+#[cfg(feature = "local")]
 pub async fn one() -> (Engine, Upstream) {
     let (engines, local, servers) = engines(1).await;
     (engines[0].clone(), Upstream::new(local, servers))

@@ -48,5 +48,7 @@ pub mod upstream;
 
 pub use fanout::{Fanout, FanoutConfig, Member, MemberId, SubscribeError};
 pub use health::{Health, ServerHealth};
-pub use ruvent::{Channel, Envelope};
-pub use upstream::{Connector, Local, Server, ServerList, Servers, Tcp, Upstream};
+pub use ruvent_contract::{Channel, Envelope};
+#[cfg(feature = "local")]
+pub use upstream::Local;
+pub use upstream::{Connector, Server, ServerList, Servers, Tcp, Upstream};

@@ -1,11 +1,11 @@
-//! The socket link: one connection to an event server over TCP and wire v2.
+//! The socket link: one connection to an event server over TCP and wire v6.
 //!
 //! This is the transport only. [`connect`] says `Hello` with the role the
-//! given [`ruvent::Hello`] names, waits for `Welcome` (or the `Bye` that came
-//! instead), and returns the same [`ruvent::Client`] an in-process connection
+//! given [`ruvent_contract::Hello`] names, waits for `Welcome` (or the `Bye` that came
+//! instead), and returns the same [`ruvent_contract::Client`] an in-process connection
 //! returns. [`open_raw`] stops below the client: the SDK's lines
 //! (`crate::link`) number their own calls. Reconnection, the unacknowledged
-//! buffer, server selection and the worker's window rules sit above this (2.9).
+//! buffer, server selection and the worker's claim admission sit above this (2.9).
 //!
 //! Two tasks serve one connection:
 //!
@@ -29,7 +29,7 @@ mod socket;
 pub use socket::Keepalive;
 
 use async_trait::async_trait;
-use ruvent::{ByeReason, Call, Client, Closed, Hello, Inbox, Link, Outbound, Welcome};
+use ruvent_contract::{ByeReason, Call, Client, Closed, Hello, Inbox, Link, Outbound, Welcome};
 use ruvent_protocol::{features, validate, Body, Decoder, Encoder, Message, ProtocolError, RecordReader, Side, DIRECT, INLINE, MAX_BODY, VERSION};
 use std::fmt;
 use std::io;
@@ -124,6 +124,7 @@ pub struct RawConnection {
 }
 
 struct Remote {
+    features: u64,
     calls: mpsc::Sender<Call>,
     max_body: usize,
 }
@@ -133,6 +134,9 @@ impl Link for Remote {
     async fn send(&self, call: Call) -> Result<(), Closed> {
         // Refused here, before a sequence number is spent on it: a call the
         // encoder would refuse must not leave a gap the server closes on.
+        if matches!(call, Call::Candidates { .. } | Call::ClaimCandidate { .. }) && self.features & features::WORK_PULL == 0 {
+            return Err(Closed);
+        }
         let call = Message::Call(call);
         if validate(&call, self.max_body).is_err() {
             return Err(Closed);
@@ -154,7 +158,7 @@ pub async fn connect(address: &str, token: &str, hello: Hello, options: Options)
 pub async fn open(address: &str, token: &str, hello: Hello, options: Options) -> io::Result<Connected> {
     let role = hello.role;
     let raw = open_raw(address, token, hello, options).await?;
-    let (client, demux, inbox) = ruvent::methods::client(raw.link, role, options.inbox);
+    let (client, demux, inbox) = ruvent_contract::methods::client(raw.link, role, options.inbox);
     demux.route(Outbound::Welcome(raw.welcome.clone())).await;
     let mut outbound = raw.outbound;
     tokio::spawn(async move {
@@ -177,7 +181,7 @@ pub async fn open_raw(address: &str, token: &str, hello: Hello, options: Options
     socket::tune(&stream, &options.keepalive)?;
     let (read, mut write) = stream.into_split();
     let mut encoder = Encoder::new().with_inline(options.inline).with_max_body(options.max_body);
-    let mut decoder = Decoder::new(Side::Client);
+    let mut decoder = Decoder::new(Side::Client).with_features(options.features);
     let mut reader = RecordReader::with_limits(read, options.direct, options.max_body);
 
     encoder.push(&Message::Hello { version: VERSION, features: options.features, token: token.to_owned(), hello })?;
@@ -188,6 +192,9 @@ pub async fn open_raw(address: &str, token: &str, hello: Hello, options: Options
         Some(other) => return Err(ProtocolError::Handshake(format!("expected a welcome, got {other:?}")).into()),
         None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection during the handshake")),
     };
+
+    let features = features & options.features;
+    encoder = encoder.with_features(features);
 
     let (calls, mut queue) = mpsc::channel::<Call>(options.queue.max(1));
     let (sink, outbound) = mpsc::channel::<Outbound>(options.inbox.max(1));
@@ -244,7 +251,7 @@ pub async fn open_raw(address: &str, token: &str, hello: Hello, options: Options
         drop(sink);
     });
 
-    Ok(RawConnection { link: Arc::new(Remote { calls, max_body: options.max_body }), outbound, welcome, features })
+    Ok(RawConnection { link: Arc::new(Remote { calls, max_body: options.max_body, features }), outbound, welcome, features })
 }
 
 /// The next whole message. `None`: the server closed at a record boundary.

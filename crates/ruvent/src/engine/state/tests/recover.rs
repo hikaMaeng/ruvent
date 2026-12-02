@@ -31,7 +31,7 @@ fn a_restart_restores_claims_with_lease_and_worker_and_counts_no_failure() {
     // Another worker's uuid names no claim: counted stale, nothing taken over.
     after.open(W2, hello(Role::Work, 3));
     let seq = after.next_seq(W2);
-    let stolen = after.call(W2, Call::Complete { seq, id: id(1), worker: wid(W2), follow_ups: Vec::new(), spooled: Vec::new() });
+    let stolen = after.call(W2, Call::Complete { seq, id: id(1), worker: wid(W2), follow_ups: Vec::new() });
     assert!(faults(&stolen, W2).is_empty());
     assert_eq!(after.s.counters.stale, 1);
     assert!(after.slot(id(1)).is_some());

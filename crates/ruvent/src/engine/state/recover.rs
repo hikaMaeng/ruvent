@@ -214,7 +214,7 @@ impl State {
             match due {
                 Some((at, due)) => self.wheel.wake_at(at, index, generation, due),
                 None => {
-                    self.lane_mut(&lane).queue.insert(key, index);
+                    self.routing.enqueue(&lane, key, index);
                 }
             }
             if let Some(at) = at {

@@ -186,7 +186,8 @@ fn streamed_follow_ups_point_at_their_body_and_come_back_pointing_at_it() {
     let parent = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let follow_ups = vec![Envelope::claimable(ch("next"), 1, Bytes::new()).with_id(id(2)), Envelope::claimable(ch("other"), 2, Bytes::new()).with_id(id(3))];
     let seq = h.next_seq(W1);
-    let effects = h.call(W1, Call::Complete { seq, id: parent.event.id, worker: wid(W1), follow_ups, spooled: vec![(0, first_body.clone()), (1, second_body.clone())] });
+    let effects =
+        h.step(|state| state.receive(W1, ReceivedCall::CompleteSpooled { seq, id: parent.event.id, worker: wid(W1), follow_ups, spooled: vec![(0, first_body.clone()), (1, second_body.clone())] }));
     let registered: Vec<(Channel, Option<Location>)> =
         effects.records.iter().filter_map(|record| if let Record::Register { event, at, .. } = record { Some((event.channel, *at)) } else { None }).collect();
     assert_eq!(registered, [(ch("next"), Some(first_body.at)), (ch("other"), Some(second_body.at))], "both are journaled, pointing at their bodies");
@@ -205,7 +206,7 @@ fn streamed_follow_ups_point_at_their_body_and_come_back_pointing_at_it() {
     h.join(W1, "work", 1);
     let parent = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let seq = h.next_seq(W1);
-    let refused = h.call(W1, Call::Complete { seq, id: parent.event.id, worker: wid(W1), follow_ups: vec![work("next")], spooled: vec![(0, first_body)] });
+    let refused = h.step(|state| state.receive(W1, ReceivedCall::CompleteSpooled { seq, id: parent.event.id, worker: wid(W1), follow_ups: vec![work("next")], spooled: vec![(0, first_body)] }));
     assert_eq!(faults(&refused, W1), [FaultKind::Malformed]);
     assert!(h.slot(id(1)).is_some());
     let _ = std::fs::remove_dir_all(&dir);

@@ -7,7 +7,7 @@
 use crate::line::backoff::Rng;
 use crate::servers::Server;
 use parking_lot::Mutex;
-use ruvent::Channel;
+use ruvent_contract::Channel;
 
 /// One server a registration may go to.
 #[derive(Clone, Debug, PartialEq, Eq)]

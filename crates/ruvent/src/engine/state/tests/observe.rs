@@ -132,6 +132,23 @@ fn stats_and_drain_need_the_operator_grant() {
     assert!(!h.s.draining());
 }
 
+#[test]
+fn replacing_one_dispatch_join_preserves_the_other_join_on_the_same_connection() {
+    let mut h = H::volatile().cast();
+    let join = |h: &mut H, req, kind, dispatch| {
+        let joined = h.call(W1, Call::Join { req, worker: wid(W1), channel: Some(ch("feed")), types: vec![kind], lease_ms: 1000, dispatch });
+        assert_eq!(sent(&joined, W1), [Outbound::Joined { req }]);
+    };
+    let publish = |h: &mut H| deliveries(&h.produce(P, Envelope::dispatch(ch("feed"), 19, Bytes::new())), W1);
+    join(&mut h, 1, 1, true);
+    join(&mut h, 2, 2, true);
+    assert_eq!(publish(&mut h), 1);
+    join(&mut h, 3, 1, false);
+    assert_eq!(publish(&mut h), 1);
+    join(&mut h, 2, 2, false);
+    assert_eq!(publish(&mut h), 0);
+}
+
 /// Drain: final `Committed` after what was sent is on disk, then
 /// `Bye{draining}`; new production connections are sent away; work goes on (2.8).
 #[test]
@@ -152,6 +169,6 @@ fn drain_sends_new_producers_away_and_closes_open_ones_after_a_final_committed()
     let newcomer = h.open(30, hello(Role::Produce, 30));
     assert_eq!(sent(&newcomer, 30), [Outbound::Bye(ByeReason::Draining)]);
     let seq = h.next_seq(W1);
-    let completed = h.call(W1, Call::Complete { seq, id: id(1), worker: wid(W1), follow_ups: Vec::new(), spooled: Vec::new() });
+    let completed = h.call(W1, Call::Complete { seq, id: id(1), worker: wid(W1), follow_ups: Vec::new() });
     assert_eq!(assigned(&completed, W1).len(), 1, "work connections carry on");
 }

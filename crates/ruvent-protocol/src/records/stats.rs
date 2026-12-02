@@ -1,4 +1,4 @@
-//! `StatsReply`'s head: every field of `ruvent::Stats`, in declaration order.
+//! `StatsReply`'s head: every field of `ruvent_contract::Stats`, in declaration order.
 //!
 //! ```text
 //! waiting, delayed, claimed, oldest_ms, memory_used, memory_budget, memory_limit,
@@ -13,8 +13,8 @@
 use super::fields::{boolean, put_bool, put_varint};
 use crate::error::ProtocolError;
 use bytes::BufMut;
-use ruvent::envelope::codec::Reader;
-use ruvent::{Channel, Counters, IdleLane, Stats, TypeStat};
+use ruvent_contract::envelope::codec::Reader;
+use ruvent_contract::{Channel, Counters, IdleLane, Stats, TypeStat};
 
 /// Most entries of each top-K list on the wire.
 pub(crate) const LIST: usize = 256;

@@ -3,6 +3,8 @@
 이벤트 서버의 장부와 엔진이다. 소켓은 없다. 인프로세스에서 바로 쓰거나 [`ruvent-server`](../ruvent-server/README.md)
 뒤에 둔다. 설계는 [개편 계획 v5](../../docs/proposals/library-overhaul.md)를 따른다(지금의 계약은 9.14 라우팅과 채널, 9.15 최소 서버).
 
+공개 경로에서 [ruvent-contract](../ruvent-contract/README.md)의 엔벨롭·코덱·연산 타입·클라이언트 메서드를 재수출한다. 이름 사전, 본문 다이제스트, 장부와 저널, 내장 연결은 코어가 구현한다.
+
 | 모듈 | 내용 |
 | --- | --- |
 | `names` | 공유 이름 핸들 `Name`, 서버 사전 `Names`(쓸어내기로 크기 상한). 연결의 자격 이름에만 쓴다. 엔벨롭에는 이름이 없다 |
@@ -16,7 +18,7 @@
 
 * **채널**은 이름 없는 UUIDv7(`Channel`, 16 B)이다. 보통 요청 하나가 채널 하나다. 서버는 채널에서 아무것도 읽지 않는다:
   계층도 접두사도 패턴도 없고, 버전 7·RFC 변형이 아니면 거절한다. 그래서 요청마다 새 채널이어도 사전 항목도 설정도 남지 않는다.
-* **타입**은 u16이다. 서버가 착수용 이벤트를 워커에게 배정할 때 쓴다(`Join`). 스냅샷도 타입으로 고른다.
+* **타입**은 u16이다. 워커가 수신 조건을 등록할 때 쓴다(`Join`). 스냅샷도 타입으로 고른다.
   0은 서버 것(삭제 결과)이라 생산자가 등록할 수 없다. 무엇을 뜻하는지는 프로젝트가 번호를 매긴다.
 * **착수**는 엔벨롭의 워커 uuid(`worker`)가 있느냐 없느냐다. 다른 표지는 없다(계획 9.16). 착수 요청(`Join`, `Claim`)은
   워커 uuid를 실어야 하고(nil이면 거절), 완료·연장·반환은 이벤트 id와 워커 uuid가 둘 다 맞아야 처리한다. 실패 보고
@@ -30,7 +32,7 @@
 | 역할 | 보내는 것 | 받는 것 |
 | --- | --- | --- |
 | 생산 | `Register{seq}`, `Delete{seq}` | 누적 `Committed`, `Fault` |
-| 작업 | `Join{워커 uuid}`(채널, 타입 집합, 또는 둘), `Window{join}`, `Complete{seq, id, 워커}`, `Extend{id, 워커}`, `Release{id, 워커}`, `Claim{id, 워커}`, 발송용 `Register` | `Assign`(워커 uuid, lease 포함), `Pending{join}`, `Committed`, 참여한 채널의 발송(발송 포함일 때) |
+| 작업 | `Join{워커 uuid}`(채널, 타입 집합, 또는 둘), `Candidates`, `ClaimCandidate`, 기존 `Window{join}`, `Complete{seq, id, 워커}`, `Extend{id, 워커}`, `Release{id, 워커}`, `Claim{id, 워커}`, 발송용 `Register` | `Pending{join}`, 후보 목록, 개별 착수 결과, 기존 `Assign`, `Committed`, 참여한 채널의 발송(발송 포함일 때) |
 | 관찰 | `Subscribe{channel}`, `Unsubscribe`, `Stats`, `Drain` | `Notice`, `Delivery`, `StatsReply` |
 
 ## 최소 사용
@@ -48,15 +50,24 @@ let (worker, mut inbox) = connect(&engine, Hello::worker("svc"), 1024).await.unw
 // 타입 참여: 어느 채널이든 타입 CALL의 일을 이 워커 uuid로 받는다(nil이면 거절).
 let me: WorkerId = EventId::new_v7().0;
 let join = worker.join(me, None, vec![CALL], Duration::from_secs(30), false).await.unwrap();
-worker.window(join, 16, 0).await.unwrap();
 let request = Channel::new(); // 요청 하나의 스트림
 producer.register_committed(Envelope::claimable(request, CALL, Bytes::from_static(b"{}"))).await.unwrap();
-if let Some(Incoming::Assign(assignment)) = inbox.recv().await {
-    let seq = worker.complete(assignment.event.id, me, Vec::new()).await.unwrap();
-    worker.committed(seq).await.unwrap();
+if let Some(Incoming::Pending(join_id)) = inbox.recv().await {
+    assert_eq!(join_id, join);
+    let page = worker.candidates(join, None, 1).await.unwrap();
+    if let Some(candidate) = page.events.first() {
+        let event = &candidate.event;
+        if let Ok(job) = worker.claim_candidate(join, event.id, event.key.unwrap()).await {
+            // job.event.payload로 일을 마친 뒤 완료를 기록한다.
+            let seq = worker.complete(job.event.id, me, Vec::new()).await.unwrap();
+            worker.committed(seq).await.unwrap();
+        }
+    }
 }
 # }
 ```
+
+예제는 참여가 끝난 뒤 새 이벤트를 등록한다. 운영 워커는 `join` 직후에도 첫 페이지를 조회해 연결 전부터 대기 중이던 일감을 찾는다. 이후에는 신호를 받거나 다음 페이지가 있을 때 조회한다.
 
 세그먼트 로그: `let (journal, recovered) = SegmentLog::open_with(dir, config.storage.segment_bytes)?; Engine::start(config, journal, recovered).await?`.
 복구는 체크포인트와 꼬리를 디스크에서 흘려 읽고(본문은 읽지 않는다), 새 세대가 디스크에 기록된 뒤에 `start`가 돌아온다.

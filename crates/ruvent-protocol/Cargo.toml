@@ -1,6 +1,6 @@
 [package]
 name = "ruvent-protocol"
-description = "The event server's binary wire protocol, version 2: records read head first, per-connection name dictionaries, vectored writes."
+description = "The event server's binary wire protocol with head-first record reads and vectored writes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-ruvent.workspace = true
+ruvent-contract.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 

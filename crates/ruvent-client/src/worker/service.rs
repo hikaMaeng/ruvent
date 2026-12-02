@@ -3,7 +3,7 @@
 
 use super::handler::{handler, HandlerFn};
 use super::{Context, Retry};
-use ruvent::{Channel, Name};
+use ruvent_contract::{Channel, Name};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
@@ -40,7 +40,7 @@ pub struct Service {
     /// cut off and released as this event's failure (B23: unless it waited
     /// for a paused channel).
     pub(crate) run_limit: Duration,
-    /// The byte bound of each window (`0`: none).
+    /// Candidate bytes reserved for claims and runs per server (zero is unlimited).
     pub(crate) window_bytes: u64,
     /// The delay of a `Retry` that names none, and of a panic.
     pub(crate) retry_delay: Duration,
@@ -75,12 +75,11 @@ impl Service {
     }
 
     /// Whether this service's join selects the event.
-    pub(crate) fn selects(&self, event: &ruvent::Envelope) -> bool {
+    pub(crate) fn selects(&self, event: &ruvent_contract::Envelope) -> bool {
         self.channel.is_none_or(|own| own == event.channel) && self.handlers.contains_key(&event.event_type)
     }
 
-    /// What the join asks for. A channel service with no handler asks for
-    /// every type (and gives each back).
+    /// The join asks only for handled types. Services without handlers skip the join.
     pub(crate) fn selection(&self) -> Selection {
         Selection { channel: self.channel, types: self.handlers.keys().copied().collect() }
     }
@@ -108,6 +107,8 @@ impl Service {
         self
     }
 
+    /// Limits the combined payload bytes of this service's pending claims and
+    /// handlers on each server. A single oversize job can run alone.
     pub fn window_bytes(mut self, bytes: u64) -> Self {
         self.window_bytes = bytes;
         self

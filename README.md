@@ -16,11 +16,13 @@ Rust로 쓴 이벤트 서버 라이브러리다. 서버 한 대가 이벤트 장
 | 실행 횟수 | 최소 1회 | 등록 시점 구독자에게 1회 |
 | 쓰임 | API 중계, 계산, 다음 단계 작업 | 결과, 스트리밍 조각, 알림 |
 
-채널은 이름 없는 UUIDv7이고 보통 요청 하나에 채널 하나를 쓴다. 타입(u16)은 서버가 착수용 이벤트를 워커에게 나눌 때만 쓴다.
+채널은 이름 없는 UUIDv7이고 보통 요청 하나에 채널 하나를 쓴다. 워커는 타입(u16)이나 채널을 지정해 일감이 생겼다는 신호를 받는다.
 엔벨롭은 바이너리이고 고정 머리가 38바이트(id, 채널, 타입, flags, 실패 횟수)다. payload는 서버가 읽지 않는다.
 
-착수는 (이벤트 id, 워커 uuid) 한 쌍으로 식별한다. 워커는 착수할 때 lease(착수 유지 기한)를 정한다. 기한 안에 완료나 연장,
-반환 중 하나를 보낸다. 기한이 지나면 서버가 이벤트를 회수해 실패 횟수를 1 올리고 다른 워커에게 넘긴다.
+워커 서버는 신호를 받으면 빈 실행 자리 수에 맞춰 후보를 조회한다. 한 번에 여러 후보의 정보를 읽어도 착수는 한 건씩 독립적으로 결정한다. 두 워커가 같은 후보를 골랐다면 장부에서 먼저 착수한 워커만 본문을 받아 실행한다.
+
+착수한 작업은 (이벤트 id, 워커 uuid) 한 쌍으로 식별한다. 워커는 착수할 때 lease(착수 유지 기한)를 정한다. 기한 안에 완료나 연장,
+반환 중 하나를 보낸다. 기한이 지나면 서버가 이벤트를 회수해 실패 횟수를 1 올린 뒤 다시 조회할 수 있게 한다.
 
 서버에 넣지 않은 것도 정해 두었다. 재시도 상한, 만료, 순서, 흐름 제어, 채널별 권한은 워커와 프록시가 맡는다. 서버는 실패 횟수만 센다.
 
@@ -32,6 +34,10 @@ Rust로 쓴 이벤트 서버 라이브러리다. 서버 한 대가 이벤트 장
 ```
 
 일반 클라이언트는 이벤트 서버에 직접 붙지 않는다. HTTP 같은 클라이언트 프로토콜, 인증, 요청-응답 매칭, 역압은 프록시가 처리한다.
+
+## 그래프 실행 라이브러리
+
+[ruvent-graph](crates/ruvent-graph/README.md)는 입력 게이트·본체·출력 게이트의 작업을 각각 착수용 이벤트로 등록한다. 출력 게이트가 고른 모든 목적지의 입력 작업이 부모 이벤트의 후속으로 이어진다. 실행 계획과 저장소는 이 크레이트를 사용하는 앱이 정한다.
 
 ## 응용 사례
 
@@ -93,14 +99,15 @@ cargo run --release -p ruvent-server -- crates/ruvent-server/server.example.json
 
 | 크레이트 | 내용 | 문서 |
 | --- | --- | --- |
-| `ruvent` | 엔벨롭과 코덱, 채널(UUIDv7), 엔진, 저널 형식 7, 운영 스냅샷, 메서드 정의와 프로세스 내부 연결 | [crates/ruvent/README.md](crates/ruvent/README.md) |
+| `ruvent-contract` | 엔벨롭과 코덱, 채널(UUIDv7), 호출·응답 타입, 클라이언트 메서드 | [crates/ruvent-contract/README.md](crates/ruvent-contract/README.md) |
+| `ruvent` | 엔진, 저널 형식 7, 운영 스냅샷, 프로세스 내부 연결과 공통 타입 재수출 | [crates/ruvent/README.md](crates/ruvent/README.md) |
 | `ruvent-protocol` | 바이너리 wire v6: 핸드셰이크, 호출 · 응답 · 알림 · 전달 레코드(이름 사전 없음) | [crates/ruvent-protocol/README.md](crates/ruvent-protocol/README.md) |
 | `ruvent-server` | 이벤트 서버 실행 파일과 수신부. JSON 설정 | [crates/ruvent-server/README.md](crates/ruvent-server/README.md) |
 | `ruvent-client` | 원격 연결 SDK와 워커 프레임워크(`Worker`, `Service`, 실행기, 재시도) | [crates/ruvent-client/README.md](crates/ruvent-client/README.md) |
 | `ruvent-proxy` | 프록시 골격: 서버별 관찰 연결, 채널마다 상위 구독 하나로 나눠 주는 팬아웃. 클라이언트 쪽 프로토콜 · 인증 · 요청-응답 · 기한 · 역압은 프로젝트 몫 | [crates/ruvent-proxy/README.md](crates/ruvent-proxy/README.md) |
 | `xtask` | 검증 명령 `cargo xtask verify` | [docs/testing.md](docs/testing.md) |
 
-메서드는 권한 단위로 일곱 개다. 착수용 등록, 발송 등록, 착수(`claim`: `Join` · `Claim`), 완료(`complete`: `Complete` ·
+메서드는 권한 단위로 일곱 개다. 착수용 등록, 발송 등록, 착수(`Join` · `Candidates` · `ClaimCandidate`, 기존 `Claim`), 완료(`complete`: `Complete` ·
 `Extend` · `Release`), 삭제, 구독, 구독 취소. 운영용 `operate`(`Stats` · `Drain`)는 따로 있다.
 
 ## 문서

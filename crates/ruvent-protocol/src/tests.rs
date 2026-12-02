@@ -3,8 +3,8 @@ use crate::records::{Body, Decoder, Encoder, Message, Side, ASSIGN, BYE, DELIVER
 use crate::{features, ProtocolError, MAX_BODY, VERSION};
 use bytes::Bytes;
 use proptest::prelude::*;
-use ruvent::envelope::codec::Malformed;
-use ruvent::{Assignment, ByeReason, Call, Channel, Counters, Envelope, EventId, FaultKind, Hello, IdleLane, Name, Outbound, Refusal, Role, Stats, TypeStat, Welcome, WorkKey, WorkerId};
+use ruvent_contract::envelope::codec::Malformed;
+use ruvent_contract::{Assignment, ByeReason, Call, Channel, Counters, Envelope, EventId, FaultKind, Hello, IdleLane, Name, Outbound, Refusal, Role, Stats, TypeStat, Welcome, WorkKey, WorkerId};
 
 /// A test channel: a UUIDv7-shaped id derived from a label, the same every time.
 pub fn ch(label: &str) -> Channel {
@@ -105,14 +105,10 @@ fn every_call() -> Vec<Call> {
         Call::Join { req: 7, worker: [0xff; 16], channel: None, types: vec![17, u16::MAX], lease_ms: 1, dispatch: false },
         Call::Join { req: 8, worker: [1; 16], channel: Some(ch("orders")), types: Vec::new(), lease_ms: 0, dispatch: false },
         Call::Window { join: 1, count: 16, bytes: 1 << 20 },
-        Call::Complete {
-            seq: 4,
-            id: id(1),
-            worker,
-            follow_ups: vec![Envelope::claimable(ch("next"), 1, Bytes::from_static(b"a")), Envelope::dispatch(ch("feed"), 19, Bytes::new())],
-            spooled: Vec::new(),
-        },
-        Call::Complete { seq: 5, id: id(1), worker, follow_ups: Vec::new(), spooled: Vec::new() },
+        Call::Candidates { req: 31, join: 1, after: Some(WorkKey { generation: 2, arrival: 1234 }), limit: 19 },
+        Call::ClaimCandidate { req: 32, join: 1, id: id(1), key: WorkKey { generation: 2, arrival: 1235 } },
+        Call::Complete { seq: 4, id: id(1), worker, follow_ups: vec![Envelope::claimable(ch("next"), 1, Bytes::from_static(b"a")), Envelope::dispatch(ch("feed"), 19, Bytes::new())] },
+        Call::Complete { seq: 5, id: id(1), worker, follow_ups: Vec::new() },
         Call::Extend { id: id(1), worker },
         Call::Release { id: id(1), worker, delay_ms: 1500, failed: true },
         Call::Claim { req: 2, id: id(1), worker, lease_ms: 5000 },
@@ -160,6 +156,7 @@ fn every_outbound() -> Vec<Outbound> {
         Outbound::Joined { req: 1 },
         Outbound::Refused { req: 2, reason: Refusal::AlreadyClaimed },
         Outbound::Pending { join: 1 << 20 },
+        Outbound::Candidates { req: 31, events: vec![ruvent_contract::Candidate { event: notice.clone(), payload_bytes: 123456 }], more: true },
         Outbound::Assign(assignment.clone()),
         Outbound::Assign(other),
         Outbound::Claimed { req: 3, assignment: Assignment { more: false, ..assignment } },
@@ -306,10 +303,34 @@ fn claim_requests_and_reports_carry_the_worker_uuid() {
 #[test]
 fn the_retired_feature_bits_are_reserved() {
     assert_eq!(features::ALL & ((1 << 1) | (1 << 5) | (1 << 6)), 0);
-    assert_eq!(features::ALL, features::SEQUENCE | features::WINDOW | features::TIMING | features::OPERATE);
+    assert_eq!(features::ALL, features::SEQUENCE | features::WINDOW | features::TIMING | features::OPERATE | features::WORK_PULL);
 }
 
-/// Every record of 2.11 round-trips (property: equal after encode and decode).
+#[test]
+fn work_pull_checks_negotiation_and_bounds_the_reply_before_reading_heads() {
+    use crate::records::CANDIDATES_REPLY;
+    let call = Message::Call(Call::Candidates { req: 1, join: 2, after: None, limit: 1 });
+    let claim = Message::Call(Call::ClaimCandidate { req: 3, join: 2, id: id(1), key: WorkKey { generation: 1, arrival: 12 } });
+    let reply = Message::Outbound(Outbound::Candidates { req: 1, events: Vec::new(), more: false });
+    assert_eq!(encode(std::slice::from_ref(&call)).unwrap(), [0x1d, 4, 0, 0, 0, 0, 0, 1, 2, 0, 1]);
+    assert_eq!(encode(std::slice::from_ref(&reply)).unwrap(), [0x2e, 3, 0, 0, 0, 0, 0, 1, 0, 0]);
+    let old = features::ALL & !features::WORK_PULL;
+    for (side, mut opener, message) in [(Side::Server, hello(Role::Work), call), (Side::Server, hello(Role::Work), claim), (Side::Client, welcome(), reply)] {
+        match &mut opener {
+            Message::Hello { features, .. } | Message::Welcome { features, .. } => *features = old,
+            _ => unreachable!(),
+        }
+        assert!(decode(&encode(&[opener, message.clone()]).unwrap(), side).is_err());
+        let mut encoder = Encoder::new().with_features(old);
+        assert!(encoder.push(&message).is_err());
+        assert!(encoder.is_empty());
+    }
+    let mut wire = encode(&[welcome()]).unwrap();
+    // req=1, more=false, count=257. No candidate heads are needed to refuse it.
+    wire.extend_from_slice(&[CANDIDATES_REPLY, 4, 0, 0, 0, 0, 0, 1, 0, 0x81, 2]);
+    assert_eq!(decode(&wire, Side::Client), Err(ProtocolError::TooLarge(257)));
+}
+
 #[test]
 fn every_call_and_every_server_message_round_trips() {
     let calls: Vec<Message> = every_call().into_iter().map(Message::Call).collect();
@@ -366,7 +387,7 @@ proptest! {
         for (index, event) in events.iter().enumerate() {
             calls.push(Message::Call(Call::Register { seq: Some(index as u64 + 1), event: event.clone() }));
         }
-        calls.push(Message::Call(Call::Complete { seq: 99, id: id(1), worker: WORKER, follow_ups: events.iter().take(2).cloned().collect(), spooled: Vec::new() }));
+        calls.push(Message::Call(Call::Complete { seq: 99, id: id(1), worker: WORKER, follow_ups: events.iter().take(2).cloned().collect() }));
         prop_assert_eq!(trip(&calls, Side::Server).unwrap(), calls);
     }
 
@@ -392,13 +413,8 @@ proptest! {
 /// Follow-ups arrive as their own records and leave the decoder as one completion.
 #[test]
 fn a_completion_is_handed_over_only_when_its_last_follow_up_arrived() {
-    let call = Call::Complete {
-        seq: 1,
-        id: id(1),
-        worker: WORKER,
-        follow_ups: vec![Envelope::dispatch(ch("a"), 20, Bytes::from_static(b"1")), Envelope::dispatch(ch("a"), 21, Bytes::from_static(b"2"))],
-        spooled: Vec::new(),
-    };
+    let call =
+        Call::Complete { seq: 1, id: id(1), worker: WORKER, follow_ups: vec![Envelope::dispatch(ch("a"), 20, Bytes::from_static(b"1")), Envelope::dispatch(ch("a"), 21, Bytes::from_static(b"2"))] };
     let bytes = encode(&[hello(Role::Work), Message::Call(call.clone())]).unwrap();
     let mut decoder = Decoder::new(Side::Server);
     let mut handed = Vec::new();
@@ -412,6 +428,27 @@ fn a_completion_is_handed_over_only_when_its_last_follow_up_arrived() {
     // hello, complete, follow-up, follow-up
     assert_eq!(handed.iter().filter(|done| **done).count(), 2, "the hello and the completion: {handed:?}");
     assert!(!decoder.gathering());
+}
+
+#[test]
+fn a_streamed_follow_up_checks_its_length_and_position() {
+    let inline = Envelope::claimable(ch("inline"), 1, Bytes::from_static(b"first"));
+    let streamed = Envelope::claimable(ch("streamed"), 2, Bytes::from_static(b"second"));
+    let call = Call::Complete { seq: 1, id: id(1), worker: WORKER, follow_ups: vec![inline.clone(), streamed.clone()] };
+    let mut records = split(&encode(&[hello(Role::Work), Message::Call(call)]).unwrap());
+    let (last, body) = records.pop().unwrap();
+    let ready = || {
+        let mut decoder = Decoder::new(Side::Server);
+        for (raw, body) in &records {
+            decoder.decode(raw, Body::Bytes(body.clone())).unwrap();
+        }
+        decoder
+    };
+    assert_eq!(ready().decode_streamed_follow_up(&last, 0), Err(ProtocolError::Malformed(Malformed::Short)));
+    let (position, message) = ready().decode_streamed_follow_up(&last, body.len() as u32).unwrap();
+    assert_eq!(position, 1);
+    let Some(Message::Call(Call::Complete { follow_ups, .. })) = message else { panic!("expected a completed call") };
+    assert_eq!(follow_ups, [inline, Envelope { payload: Bytes::new(), ..streamed }]);
 }
 
 #[test]

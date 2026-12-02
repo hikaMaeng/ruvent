@@ -6,8 +6,8 @@ use crate::error::ProtocolError;
 use crate::io::Parts;
 use crate::{features, INLINE, MAX_BODY, VERSION};
 use bytes::{BufMut, Bytes, BytesMut};
-use ruvent::envelope::codec::{self, Layout};
-use ruvent::{Assignment, Envelope, Role};
+use ruvent_contract::envelope::codec::{self, Layout};
+use ruvent_contract::{Assignment, Envelope, Role};
 
 /// The longest text one head carries (a token, a credential).
 const TEXT: usize = 32 << 10;
@@ -54,7 +54,7 @@ impl Encoder {
         Encoder { features: features::ALL, inline: INLINE, max_body: MAX_BODY, now: 0, buf: BytesMut::with_capacity(4096), parts: Vec::new(), parted: 0 }
     }
 
-    /// The feature bits written into `Welcome` (from `Outbound::Welcome`).
+    /// The feature bits written into `Welcome` and used to gate optional records.
     pub fn with_features(mut self, features: u64) -> Self {
         self.features = features;
         self
@@ -111,6 +111,9 @@ impl Encoder {
 
     /// Everything that could refuse `message`, before a byte is written.
     fn check(&self, message: &Message) -> Result<(), ProtocolError> {
+        if matches!(message, Message::Call(Call::Candidates { .. } | Call::ClaimCandidate { .. }) | Message::Outbound(Outbound::Candidates { .. })) {
+            require_work_pull(self.features)?;
+        }
         validate(message, self.max_body)
     }
 
@@ -230,6 +233,19 @@ impl Encoder {
                 put_varint(out, u64::from(*count));
                 put_varint(out, *bytes);
             }),
+            Call::Candidates { req, join, after, limit } => self.plain(CANDIDATES, |out| {
+                put_varint(out, u64::from(*req));
+                put_varint(out, u64::from(*join));
+                put_key(out, *after);
+                put_varint(out, u64::from(*limit));
+            }),
+            Call::ClaimCandidate { req, join, id, key } => self.plain(CLAIM_CANDIDATE, |out| {
+                put_varint(out, u64::from(*req));
+                put_varint(out, u64::from(*join));
+                out.put_slice(&id.0);
+                put_varint(out, u64::from(key.generation));
+                put_varint(out, key.arrival);
+            }),
             Call::Complete { seq, id, worker, follow_ups, .. } => {
                 self.plain(COMPLETE, |out| {
                     put_varint(out, *seq);
@@ -286,6 +302,15 @@ impl Encoder {
                 out.put_u8(reason.code());
             }),
             Outbound::Pending { join } => self.plain(PENDING, |out| put_varint(out, u64::from(*join))),
+            Outbound::Candidates { req, events, more } => self.plain(CANDIDATES_REPLY, |out| {
+                put_varint(out, u64::from(*req));
+                put_bool(out, *more);
+                put_varint(out, events.len() as u64);
+                for candidate in events {
+                    let _ = codec::encode_head(&candidate.event, Layout::Notice, out);
+                    put_varint(out, candidate.payload_bytes);
+                }
+            }),
             Outbound::Assign(assignment) => self.assignment(ASSIGN, None, assignment),
             Outbound::Claimed { req, assignment } => self.assignment(CLAIMED, Some(*req), assignment),
             Outbound::Subscribed { req, channel, backlog, more } => {
@@ -337,10 +362,7 @@ pub fn validate(message: &Message, max_body: usize) -> Result<(), ProtocolError>
             }
         }
         Message::Call(Call::Register { event, .. }) => check_event(event, Layout::Request, max_body)?,
-        Message::Call(Call::Complete { follow_ups, spooled, .. }) => {
-            if !spooled.is_empty() {
-                return Err(ProtocolError::Malformed(codec::Malformed::Forbidden("a spooled body travels only inside the server")));
-            }
+        Message::Call(Call::Complete { follow_ups, .. }) => {
             for event in follow_ups {
                 check_event(event, Layout::Request, max_body)?;
             }
@@ -352,6 +374,7 @@ pub fn validate(message: &Message, max_body: usize) -> Result<(), ProtocolError>
                 check_event(event, Layout::Notice, max_body)?;
             }
         }
+        Message::Outbound(Outbound::Candidates { events, more, .. }) => check_candidates(events, *more)?,
         Message::Outbound(Outbound::Notice(event)) => check_event(event, Layout::Notice, max_body)?,
         Message::Outbound(Outbound::Delivery(event)) => check_event(event, Layout::Delivery, max_body)?,
         _ => {}

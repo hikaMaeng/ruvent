@@ -51,15 +51,15 @@ fn join_all(h: &mut H, session: SessionId) {
 
 fn check(state: &State) -> Result<(), TestCaseError> {
     let mut in_lanes = 0usize;
-    for (key, lane) in &state.lanes {
-        for (work_key, index) in &lane.queue {
+    for (key, queue) in state.routing.queues() {
+        for (work_key, index) in queue {
             let slot = state.slots.get(*index).expect("a lane names a live slot");
             prop_assert!(matches!(slot.place, Place::Waiting), "a lane holds waiting events only");
             prop_assert_eq!(&slot.lane(), key);
             prop_assert_eq!(slot.fixed.key, *work_key);
             in_lanes += 1;
         }
-        prop_assert!(!lane.is_idle(), "an idle lane is dropped");
+        prop_assert!(!state.routing.idle(key), "an idle lane is dropped");
     }
     let mut waiting = 0usize;
     let mut bytes = 0u64;
@@ -75,8 +75,8 @@ fn check(state: &State) -> Result<(), TestCaseError> {
                     let entry = joins.entry(*join).or_default();
                     entry.0 += 1;
                     entry.1 += slot.len();
-                    prop_assert!(state.joins.get(join).is_some_and(|found| found.attempts.contains(&index)));
-                    prop_assert_eq!(state.joins.get(join).map(|found| found.worker), Some(attempt.worker), "an attempt counts against a join of its own worker");
+                    prop_assert!(state.routing.attempts(join).any(|held| held == index));
+                    prop_assert_eq!(state.routing.lease(join).map(|(_, worker)| worker), Some(attempt.worker), "an attempt counts against a join of its own worker");
                 }
                 prop_assert_eq!(slot.envelope().worker, Some(attempt.worker), "the envelope's worker is the claim's");
             }
@@ -85,9 +85,8 @@ fn check(state: &State) -> Result<(), TestCaseError> {
     }
     prop_assert_eq!(waiting, in_lanes, "every waiting event is in its lane");
     prop_assert_eq!(bytes, state.slot_bytes, "managed bytes are the sum over the events");
-    for (id, join) in &state.joins {
-        prop_assert_eq!((join.claimed, join.claimed_bytes), joins.get(id).copied().unwrap_or_default(), "join {:?}", id);
-        prop_assert_eq!(join.claimed as usize, join.attempts.len());
+    for (id, count, bytes) in state.routing.occupancies() {
+        prop_assert_eq!((count as u32, bytes), joins.get(id).copied().unwrap_or_default(), "join {:?}", id);
     }
     Ok(())
 }
@@ -120,7 +119,7 @@ proptest! {
                         let session = join.map_or(W1, |join| join.0);
                         let follow_ups = if follow { vec![work("a"), Envelope::dispatch(ch("feed"), 10, Bytes::new())] } else { Vec::new() };
                         let seq = h.next_seq(session);
-                        h.call(session, Call::Complete { seq, id, worker, follow_ups, spooled: Vec::new() });
+                        h.call(session, Call::Complete { seq, id, worker, follow_ups });
                     }
                 }
                 Step::Release(at, failed, delay) => {

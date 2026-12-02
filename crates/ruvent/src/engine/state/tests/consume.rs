@@ -126,7 +126,7 @@ fn a_lease_that_runs_out_reclaims_under_the_same_id_and_closes_the_window() {
     h.advance(1);
     let slot = h.slot(id(1)).expect("the same logical id");
     assert_eq!((slot.failures, slot.attempt().is_some()), (1, false));
-    assert_eq!(h.s.joins[&(W1, 1)].count, 0, "the window is closed");
+    assert_eq!(h.s.routing.window_count(&(W1, 1)), Some(0), "the window is closed");
     let again = assigned(&h.join(W2, "work", 1), W2);
     assert_eq!(again[0].event.id, id(1));
     assert_eq!(again[0].event.worker, Some(wid(W2)), "claimed again, under the new worker's uuid");
@@ -161,7 +161,7 @@ fn a_report_naming_another_worker_is_stale_and_changes_nothing() {
     let assignment = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let before = h.slot(id(1)).unwrap().attempt().unwrap().clone();
     let seq = h.next_seq(W2);
-    let completed = h.call(W2, Call::Complete { seq, id: id(1), worker: wid(W2), follow_ups: Vec::new(), spooled: Vec::new() });
+    let completed = h.call(W2, Call::Complete { seq, id: id(1), worker: wid(W2), follow_ups: Vec::new() });
     assert!(faults(&completed, W2).is_empty(), "late or stale: counted, not told");
     h.now = 5_000;
     h.call(W2, Call::Extend { id: id(1), worker: wid(W2) });
@@ -210,9 +210,30 @@ fn extend_moves_the_attempt_to_the_extending_connections_join() {
     let attempt = h.slot(id(1)).unwrap().attempt().unwrap().clone();
     assert_eq!(attempt.until, 32_000, "re-armed at its length from now");
     assert_eq!(attempt.join, Some(h.join_id(W1 + 10, "work")));
-    assert_eq!(h.s.joins[&h.join_id(W1 + 10, "work")].claimed, 1, "counted against the new join");
+    assert_eq!(h.s.routing.attempts(&h.join_id(W1 + 10, "work")).count(), 1, "counted against the new join");
     let next = h.produce(P, work("work").with_id(id(2)));
     assert!(assigned(&next, W1 + 10).is_empty(), "its window of one is taken by the extended attempt");
+}
+
+#[test]
+fn moving_a_live_claim_refills_the_source_and_charges_bytes_to_the_target() {
+    let mut h = H::volatile().cast();
+    h.join(W1, "work", 0);
+    h.join_as(W2, wid(W1), "work", 0);
+    let window = |h: &mut H, session| h.call(session, Call::Window { join: h.join_id(session, "work").1, count: 2, bytes: 1 });
+    window(&mut h, W1);
+    h.produce(P, work("work").with_id(id(1)));
+    h.produce(P, work("work").with_id(id(2)));
+    assert_eq!(h.waiting("work"), 1);
+
+    let moved = h.call(W2, Call::Extend { id: id(1), worker: wid(W1) });
+    assert_eq!(assigned(&moved, W1)[0].event.id, id(2));
+    h.produce(P, work("work").with_id(id(3)));
+    assert!(assigned(&window(&mut h, W2), W2).is_empty());
+
+    let seq = h.next_seq(W2);
+    let done = h.call(W2, Call::Complete { seq, id: id(1), worker: wid(W1), follow_ups: Vec::new() });
+    assert_eq!(assigned(&done, W2)[0].event.id, id(3));
 }
 
 /// `Release{failed = false}` keeps the count, `failed = true` raises it, a delay hides it (2.4).
@@ -273,9 +294,9 @@ fn a_join_name_in_use_is_refused_for_another_selection_and_leaves_nothing_behind
     assert_eq!(join(&mut h, 7, vec![1]), [Outbound::Joined { req: 7 }]);
     assert_eq!(join(&mut h, 7, vec![2]), [Outbound::Refused { req: 7, reason: Refusal::Malformed }], "name 7 holds another selection");
     assert_eq!(join(&mut h, 7, vec![1]), [Outbound::Joined { req: 7 }], "the same selection under its own name changes its terms");
-    assert!(!h.s.type_joins.contains_key(&2), "the refused selection left no index entry");
-    assert_eq!(h.s.type_joins.get(&1).map(Vec::len), Some(1), "one join for type 1, not two");
-    assert_eq!(h.s.sessions.get(&W1).map(|open| open.joins.clone()), Some(vec![7]), "the connection names it once");
+    assert!(h.s.routing.joins_for_type(2).is_none(), "the refused selection left no index entry");
+    assert_eq!(h.s.routing.joins_for_type(1), Some(1), "one join for type 1, not two");
+    assert_eq!(h.s.routing.session_joins(W1), &[7], "the connection names it once");
 }
 
 /// A join names a UUIDv7 channel, a set of types, or both; a type join may
@@ -339,7 +360,7 @@ fn a_join_or_claim_without_a_worker_uuid_is_refused() {
     h.produce(P, work("work").with_id(id(1)));
     let joined = h.call(W1, Call::Join { req: 1, worker: [0; 16], channel: Some(ch("work")), types: Vec::new(), lease_ms: 1000, dispatch: false });
     assert_eq!(sent(&joined, W1), [Outbound::Refused { req: 1, reason: Refusal::Malformed }]);
-    assert!(h.s.sessions[&W1].joins.is_empty(), "no join was made");
+    assert!(h.s.routing.session_joins(W1).is_empty(), "no join was made");
     let claimed = h.call(W1, Call::Claim { req: 2, id: id(1), worker: [0; 16], lease_ms: 1000 });
     assert_eq!(sent(&claimed, W1), [Outbound::Refused { req: 2, reason: Refusal::Malformed }]);
     assert!(h.slot(id(1)).unwrap().attempt().is_none(), "still waiting, unclaimed");
@@ -354,7 +375,7 @@ fn a_report_without_a_worker_uuid_is_malformed() {
     h.join(W1, "work", 1);
     h.produce(P, work("work").with_id(id(1)));
     let seq = h.next_seq(W1);
-    let completed = h.call(W1, Call::Complete { seq, id: id(1), worker: [0; 16], follow_ups: Vec::new(), spooled: Vec::new() });
+    let completed = h.call(W1, Call::Complete { seq, id: id(1), worker: [0; 16], follow_ups: Vec::new() });
     assert_eq!(faults(&completed, W1), [FaultKind::Malformed]);
     let extended = h.call(W1, Call::Extend { id: id(1), worker: [0; 16] });
     assert!(faults(&extended, W1).is_empty(), "told once per connection");

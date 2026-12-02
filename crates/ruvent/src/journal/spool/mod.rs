@@ -175,7 +175,7 @@ impl SpoolWrite {
 }
 
 /// A body on disk, not yet adopted by the ledger. Hand it to the engine with
-/// the completion whose follow-up it is (`Call::Complete::spooled`).
+/// the completion whose follow-up it is through `Session::complete_spooled`.
 #[derive(Clone)]
 pub struct Spooled {
     pub at: Location,

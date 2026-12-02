@@ -76,8 +76,9 @@ pub struct ServerOptions {
     pub direct: usize,
     /// How long a new connection has to send its `Hello`.
     pub handshake: Duration,
-    /// S7: the unsent bytes an observation connection may hold (the dispatch
-    /// and notice bytes, for a work connection) before it is sent `Bye{slow}`.
+    /// S7: byte budget for unsent observations and work-connection dispatches.
+    /// A pull connection also counts candidate and claim replies, and waits for
+    /// their socket write before taking more replies once the budget is reached.
     pub unsent: u64,
     /// S20: how long a staged close waits for the peer to close after `Bye`.
     pub close: Duration,
@@ -179,7 +180,7 @@ async fn connection(stream: TcpStream, engine: Engine, credentials: Arc<Credenti
     let _ = socket::tune(&stream, &options.keepalive);
     let (read, write) = stream.into_split();
     let mut reader = ruvent_protocol::RecordReader::with_limits(read, options.direct, options.max_body);
-    let mut decoder = ruvent_protocol::Decoder::new(ruvent_protocol::Side::Server);
+    let mut decoder = ruvent_protocol::Decoder::new(ruvent_protocol::Side::Server).with_features(options.features);
     let encoder = ruvent_protocol::Encoder::new().with_features(options.features).with_inline(options.inline).with_max_body(options.max_body);
     let hello = match handshake::hello(&mut reader, &mut decoder, &credentials, options.handshake).await {
         Ok(hello) => hello,
@@ -188,8 +189,13 @@ async fn connection(stream: TcpStream, engine: Engine, credentials: Arc<Credenti
             return close::refuse(write, reader, encoder, refusal, options.close).await;
         }
     };
+    // Existing bits advertise server capabilities. Work pull requires both peers.
+    let negotiated_pull = decoder.features() & features::WORK_PULL;
+    let options = ServerOptions { features: (options.features & !features::WORK_PULL) | negotiated_pull, ..options };
+    let encoder = encoder.with_features(options.features);
     let role = hello.role;
-    let Ok((session, outbound)) = engine.open(hello).await else {
+    let wire_body_limit = options.max_body.min(u32::MAX as usize);
+    let Ok((session, outbound)) = engine.open_with_body_limit(hello, wire_body_limit).await else {
         drop(lifeline);
         return close::refuse(write, reader, encoder, handshake::Refusal::Bye(ruvent::ByeReason::Draining), options.close).await;
     };

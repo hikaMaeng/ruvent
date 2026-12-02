@@ -9,8 +9,9 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 ruvent = { path = "crates/ruvent" }
+ruvent-contract = { path = "crates/ruvent-contract" }
 ruvent-protocol = { path = "crates/ruvent-protocol" }
-ruvent-client = { path = "crates/ruvent-client" }
+ruvent-client = { path = "crates/ruvent-client", default-features = false }
 ruvent-proxy = { path = "crates/ruvent-proxy" }
 async-trait = "0.1"
 bytes = "1"

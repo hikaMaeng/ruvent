@@ -9,7 +9,7 @@
 //! | 3 | `Forbidden` | `InvalidId` | `AlreadyClaimed` |
 //! | 4 | `Superseded` | `IdConflict` | `Malformed` |
 //! | 5 | `Slow` | `FollowUpConflict` | `Closed` |
-//! | 6 | `Draining` | `SequenceGap` | |
+//! | 6 | `Draining` | `SequenceGap` | `Overlap` |
 //! | 7 | `Protocol` | | |
 
 use std::fmt;

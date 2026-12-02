@@ -13,8 +13,7 @@
 자격별 `Grant`(메서드)로 판정한다. 그보다 좁은 범위는 없다(계획 9.15). 연결 수는 "프록시 수 + 워커 서버 수"다.
 
 **채널과 타입(계획 9.14).** 채널은 이름 없는 UUIDv7(16 B)이다. 서버는 채널에서 아무것도 읽지 않는다. 버전 7·RFC
-변형이 아니면 거절할 뿐이다. 보통 요청 하나가 채널 하나다. 타입은 u16이고 서버가 착수용 이벤트를 워커에게 배정할
-때 쓴다(`Join`: 채널, 타입 집합, 또는 둘). 스냅샷도 타입으로 고른다. 0은 서버 것(삭제 결과)이다.
+변형이 아니면 거절할 뿐이다. 보통 요청 하나가 채널 하나다. 타입은 u16이고 워커의 수신 조건에 쓴다(`Join`: 채널, 타입 집합, 또는 둘). 스냅샷도 타입으로 고른다. 0은 서버 것(삭제 결과)이다.
 
 **서버가 하지 않는 일(계획 9.15).** 격리, 만료, 순서(그룹 직렬화), 생산자 정지, 휘발 설정, 권한의 범위, 대리
 사용자. 서버는 실패 횟수를 세기만 하고, 그 수로 무엇을 할지는 워커가 정한다. 그런 정책은 앞뒤 처리기와 프록시가 갖는다.
@@ -37,16 +36,15 @@ tokio 태스크 하나가 장부를 쥐고 `mpsc` + `recv_many`로 연산을 받
 * `State`([state/mod.rs](../crates/ruvent/src/engine/state/mod.rs))는 순수 상태 기계다. 시각을 입력으로
   받고 태스크·소켓·시계가 없다. 부분은 폴더로 나뉜다: 생산(`produce`, `producers`), 소비(`consume`, `lanes`,
   `wheel`), 메모리(`memory`), 디스크(`disk`, `checkpoint`), 복구(`recover`), 관찰(`observe`), 슬롯(`slots`).
+* 대기열, 참여자별 작업 목록, 점유 바이트는 [Routing](../crates/ruvent/src/engine/state/lanes.rs)이 관리한다. 완료·반환·lease 만료 때 이 모듈이 자리를 돌려준다. 슬롯의 상태, 기한 휠과 저널 기록은 상위 장부가 같은 단계에서 조정한다.
 * **식별자.** 논리 id는 회수해도 바뀌지 않는다. 착수는 (이벤트 id, 워커 uuid) 쌍이 이름이고 시도 표지는 없다. `WorkKey`
   (세대, u64 도착 순번)가 대기 순서다. 세대는 기동 때만 오른다. 대기 줄은 (채널, 타입)별이다.
 * **생산.** 생산자 순번표가 재전송을 조용히 버리고, 연산별 기준(영속 레코드는 fsync, 그 밖은 적용)으로
   누적 `Committed`를 낸다. 계기는 로그 쓰기 완료와 장부 묶음 끝이다. 타이머는 없다.
-* **소비.** 작업 연결이 `Join`(채널, 타입 집합, 또는 둘)하고 그 참여에 절댓값 창
-  (`Window{join}`)을 연다. 참여의 이름은 그 `Join`의 `req`다. 같은 연결의 겹치는 참여는 거절한다(`Overlap`).
-  장부는 자리가 남은 참여자를 등록순으로 돌아가며 배정한다(`Assign`). 채널 참여는 줄의 구성원으로 들고, 타입
-  참여는 타입별 목록(`type_joins`)과 타입별 줄 목록(`typed_lanes`)으로 찾는다. 타입 참여만 받는 줄은 비면
-  지우므로 요청마다 새 채널이어도 줄이 남지 않는다. lease는 배정한 순간부터 재고, 회수하면 그 참여의 창을
-  닫는다. `Extend`, `Release{지연, 실패}`, `not_before`가 있다.
+* 작업 연결은 `Join`으로 워커 UUID와 lease, 수신할 채널이나 타입을 등록한다. 워커는 참여 직후 한 번 조회해 이미 대기 중인 일을 찾는다. 이후 일감이 생기면 서버가 해당 참여에 `Pending`을 보낸다. 워커가 `Candidates`로 읽는 것은 대기 중인 이벤트의 식별자, 작업 키, 본문 크기 등이다. 후보를 조회하는 동안 다른 워커도 같은 이벤트를 볼 수 있다.
+* 착수하려는 워커는 `ClaimCandidate`에 참여 번호, 이벤트 ID와 조회한 작업 키를 넣는다. 장부가 해당 등록 건을 아직 착수할 수 있는지 확인한 뒤 워커 UUID와 lease를 기록한다. 성공 응답에 본문이 실린다. 다른 워커가 먼저 착수했거나 같은 ID로 새 이벤트가 등록됐다면 요청은 거절된다.
+* TCP 연결은 서버의 송신 본문 상한(`max_body`)을 등록한다. 상한보다 큰 일감이 저널에 있어도 그 연결에서 조회하거나 착수해 슬롯을 점유하지 않는다. 처리하려면 해당 크기를 지원하는 연결이 필요하다. 내장 연결에는 TCP 상한을 적용하지 않는다.
+* 워커가 여러 서버에서 신호를 받았을 때 어디서 몇 건을 가져올지는 SDK가 정한다. 소켓에서는 wire v6의 `WORK_PULL` 기능을 협상한다. 구판 워커가 명시적으로 `Window`를 열면 서버는 기존 `Assign`으로 응답한다. 배포할 때는 이벤트 서버를 먼저 교체한다.
 * **착수 = 워커 uuid.** 착수는 엔벨롭의 워커 uuid가 있느냐 없느냐다(계획 9.16). 착수 요청(`Join`, `Claim`)은 워커 uuid를
   실어야 하고 nil이면 `Refused{malformed}`다. 완료·연장·반환은 이벤트 id와 워커 uuid가 둘 다 맞아야 하고, 안 맞으면 `stale`로
   센다. 반환은 워커 uuid를 지우고 실패면 실패 횟수를 올려 다른 워커가 착수하게 한다. lease는 장부의 착수 기록(`Attempt`)에 있다.
@@ -64,7 +62,7 @@ tokio 태스크 하나가 장부를 쥐고 `mpsc` + `recv_many`로 연산을 받
   매 깨어남 뒤의 뒷정리(`upkeep`)다. 깨어남·묶음·연산·송신·비행 수도 센다. 값은 늘기만 하는 원자 카운터이고,
   `Engine::ledger_profile()`로 두 번 읽어 차이를 본다. 타이머는 없다. 끄면 시계를 읽지 않는다.
 
-## 엔벨롭 ([crates/ruvent/src/envelope](../crates/ruvent/src/envelope/mod.rs))
+## 엔벨롭 ([crates/ruvent-contract/src/envelope](../crates/ruvent-contract/src/envelope/mod.rs))
 
 ```text
  고정 머리 38   id 16 · channel 16 · type u16 · flags u16 · failures u16
@@ -123,8 +121,7 @@ tokio 태스크 하나가 장부를 쥐고 `mpsc` + `recv_many`로 연산을 받
 * **옛 형식은 옮기지 않는다.** 경로가 파일이면(형식 2 이하, 형식 3의 단일 파일) 거부하고 그대로 둔다. 형식 3~5의 세그먼트도 거부한다.
 * **읽기 경로.** 캐시에 없는 본문은 blocking 읽기가 가져와 엔진 inbox로 돌려준다. 그동안 그 연결의 뒤 송신은
   기다리고 세그먼트는 pin된다. 콜드 머리를 보낸 줄은 다음 본문을 미리 읽는다(`read_ahead`).
-* **흘려 읽기.** 작업 연결의 후속 본문은 `Engine::body_to_disk`가 예라고 하면 `Spool`로 본문 열에
-  받고 `Call::Complete::spooled`로 넘긴다. `Register`가 그 위치를 가리킨다.
+* **흘려 읽기.** 착수용 후속 본문을 받으면 메모리 사용량에 본문 길이를 더해 고수위 도달 여부를 판단한다. 고수위에 닿으면 `Spool`로 기록해 `Session::complete_spooled`에 위치를 넘긴다. 구독자에게 발송할 후속 본문은 메모리로 받는다.
 
 ## 운영 스냅샷 ([crates/ruvent/src/snapshot](../crates/ruvent/src/snapshot/mod.rs))
 
@@ -136,10 +133,11 @@ tokio 태스크 하나가 장부를 쥐고 `mpsc` + `recv_many`로 연산을 받
 
 wire v6. 레코드 `[tag][head_len][body_len][head][body]`의 연속이고 바깥 프레임은 없다. 핸드셰이크(Hello/Welcome/Bye),
 호출·응답·알림·전달 레코드로 이뤄진다. 이름 사전은 없다. 채널은 16 B, 타입은 u16으로 실린다. 엔벨롭 머리는
-코어 코덱 하나로 인코딩한다. 태그 표는 `crates/ruvent-protocol/src/lib.rs`의 모듈 문서에 있다.
+`ruvent-contract`의 코덱으로 인코딩한다. 태그 표는 `crates/ruvent-protocol/src/lib.rs`의 모듈 문서에 있다.
 
-## 메서드 계약 ([crates/ruvent/src/methods](../crates/ruvent/src/methods/mod.rs))
+## 메서드 계약 ([crates/ruvent-contract/src/methods](../crates/ruvent-contract/src/methods.rs))
 
+* `ruvent-contract`가 호출·응답과 엔벨롭을 정의한다. TCP로 받은 후속 본문을 디스크에 기록하면 서버가 `Session::complete_spooled`로 위치를 넘긴다. wire v6 요청에는 디스크 위치 필드가 없다.
 * `Methods` 트레이트 하나에 구현은 `Client` 하나뿐이다. 링크(`Link`)가 둘이다. 인프로세스 링크는 엔진
   연산함으로 보내고(`ruvent::connect`), 소켓 링크는 쓰기 태스크로 보낸다(`ruvent_client::remote::connect`).
 * 서버가 보낸 것은 도착 순서대로 `Demux::route`가 나눈다. 응답은 호출자에게, 알림·전달은 `Inbox`로 간다.
@@ -148,8 +146,8 @@ wire v6. 레코드 `[tag][head_len][body_len][head][body]`의 연속이고 바�
 
 ## 워커와 프록시
 
-* 워커 프레임워크([crates/ruvent-client](../crates/ruvent-client/README.md)): 서비스마다 lane 태스크 하나가
-  허가, 보관 알림, 재조회를 소유한다. 실행은 착수 → 핸들러 → 완료다. 허가는 핸들러가 끝나면 돌아온다.
+* 워커 프레임워크([crates/ruvent-client](../crates/ruvent-client/README.md)): 워커가 서비스마다
+  서버별 대기 신호와 후보 목록을 관리한다. 서비스의 실행 자리는 착수 응답 대기와 실행 중인 핸들러가 함께 쓴다.
 * 프록시([crates/ruvent-proxy](../crates/ruvent-proxy/README.md)): 발송 팬아웃 계층(개편 계획 4장)의 골조다. 서버 목록의
   모든 서버에 SDK 관찰자로 붙고(keepalive와 재접속은 SDK), 채널마다 서버마다 상향 구독 하나를 두고
   구성원에게 나눠 보낸다. 구성원이 붙을 때마다 관찰자에 구독을 한 번 더 내고, 관찰자가 붙인 ticket 이상인 그 서버의

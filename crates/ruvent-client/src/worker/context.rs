@@ -4,7 +4,7 @@
 use super::{Message, RunKey};
 use crate::producer::{Producer, ProducerError, Sent};
 use parking_lot::Mutex;
-use ruvent::{Bytes, Channel, Envelope, EventId, WorkKey, WorkerId};
+use ruvent_contract::{Bytes, Channel, Envelope, EventId, WorkKey, WorkerId};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

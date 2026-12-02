@@ -8,12 +8,14 @@
 //! producer the same connector and list.
 //!
 //! [`Upstream`] names the three things that decide it: how a connection is
-//! opened ([`Connector`]: [`Tcp`] to real servers, [`Local`] to engines in
+//! opened ([`Connector`]: [`Tcp`] to real servers, `Local` to engines in
 //! this process), which servers ([`ServerList`]: [`Servers`] is a list set in
 //! code; a router keeps its own), and the credential an in-process
 //! connection runs under (over TCP the token decides).
 
-pub use ruvent_client::link::{Conn, Connector, Local, Tcp};
+#[cfg(feature = "local")]
+pub use ruvent_client::link::Local;
+pub use ruvent_client::link::{Conn, Connector, Tcp};
 pub use ruvent_client::servers::{Server, ServerList, Servers};
 
 use std::sync::Arc;

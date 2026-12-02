@@ -36,10 +36,12 @@
 //! connection owner may dedup again; the ledger does it so a misconfigured
 //! producer cannot fill the send buffer with faults.
 
+mod candidates;
 mod checkpoint;
 mod consume;
 mod disk;
 mod lanes;
+mod legacy_push;
 mod lifecycle;
 mod memory;
 mod observe;
@@ -53,14 +55,20 @@ pub use disk::Warm;
 
 use super::config::{EngineConfig, Grants, Method};
 use super::ops::{ByeReason, Call, Counters, FaultKind, Hello, Outbound, Refusal, Role, SessionId, Welcome};
-use crate::envelope::{Channel, Envelope, EventId, ProducerId, WorkKey};
-use crate::journal::{Location, Record};
+use crate::envelope::{Channel, Envelope, EventId, ProducerId, WorkKey, WorkerId};
+use crate::journal::{Location, Record, Spooled};
 use crate::names::{Name, Names};
-use lanes::{Join, Lane, LaneKey};
+use lanes::{LaneKey, Routing};
 use producers::Producers;
-use slots::{Index, JoinId, Slots};
+use slots::{Index, Slots};
 use std::collections::{HashMap, HashSet, VecDeque};
 use wheel::Wheel;
+
+/// Only a completion can carry server-owned spool handles across the engine inbox.
+pub(super) enum ReceivedCall {
+    Call(Call),
+    CompleteSpooled { seq: u64, id: EventId, worker: WorkerId, follow_ups: Vec<Envelope>, spooled: Vec<(u32, Spooled)> },
+}
 
 /// Where fresh ids come from. UUIDv7 unless a test supplies its own.
 pub trait IdSource: Send + 'static {
@@ -115,28 +123,26 @@ pub struct Effects {
 /// | cleared by | `State::close` |
 struct Session {
     role: Role,
+    max_body: u64,
     credential: Name,
     producer: Option<ProducerId>,
     acks: bool,
     /// Its subscriptions.
     channels: HashSet<Channel>,
-    /// Its joins, by the `req` of their `Join`.
-    joins: Vec<u32>,
     /// Fault kinds already told on this connection (2.7).
     faults: u8,
 }
 
 /// Who receives what on a channel.
 ///
-/// | key | channel (subscriptions), channel (dispatch joins) |
+/// | key | channel |
 /// | --- | --- |
-/// | lifetime | subscribe or join ~ unsubscribe or close |
-/// | bound | subscriptions + dispatch joins |
+/// | lifetime | subscribe ~ unsubscribe or close |
+/// | bound | subscriptions |
 /// | cleared by | `State::unsubscribe_from`, `State::close` |
 #[derive(Default)]
 struct Subscribers {
     exact: HashMap<Channel, Vec<SessionId>>,
-    dispatch: HashMap<Channel, Vec<SessionId>>,
 }
 
 fn remove_from<K: std::hash::Hash + Eq, V: PartialEq>(map: &mut HashMap<K, Vec<V>>, name: &K, item: V) {
@@ -162,13 +168,9 @@ impl Subscribers {
 
     /// Subscribers of `channel`; with `dispatch`, also the joins that take
     /// the channel's dispatch events.
-    fn of(&self, channel: &Channel, dispatch: bool) -> Vec<SessionId> {
+    fn of(&self, channel: &Channel, dispatch: impl Iterator<Item = SessionId>) -> Vec<SessionId> {
         let mut found: Vec<SessionId> = self.exact.get(channel).cloned().unwrap_or_default();
-        if dispatch {
-            if let Some(list) = self.dispatch.get(channel) {
-                found.extend(list);
-            }
-        }
+        found.extend(dispatch);
         if found.len() > 1 {
             found.sort_unstable();
             found.dedup();
@@ -195,31 +197,16 @@ pub struct State {
     strict: bool,
     memory_limit: u64,
     slots: Slots,
-    lanes: HashMap<LaneKey, Lane>,
+    routing: Routing,
     wheel: Wheel,
     producers: Producers,
     /// Bytes counted for every slot.
     slot_bytes: u64,
     sessions: HashMap<SessionId, Session>,
-    joins: HashMap<JoinId, Join>,
-    /// Joins with a channel, by channel, in join order.
-    channel_joins: HashMap<Channel, Vec<JoinId>>,
-    /// Joins without a channel, by each of their types, in join order.
-    ///
-    /// | key | type | scope | one engine | lifetime | while such a join selects it |
-    /// | bound | joins × their types | cleared by | `State::part` and a replacing `Join` |
-    type_joins: HashMap<u16, Vec<JoinId>>,
-    /// The lanes there are, by type: where a join without a channel looks.
-    ///
-    /// | key | type | scope | one engine | lifetime | while a lane of that type exists |
-    /// | bound | the lanes | cleared by | `State::tidy` |
-    typed_lanes: HashMap<u16, HashSet<LaneKey>>,
-    next_order: u64,
     subscribers: Subscribers,
     /// Lanes that got events still waiting for the disk (Strict): offered when it lands.
     awaiting: VecDeque<(u64, LaneKey)>,
     /// Work for the end of the current step.
-    to_fill: Vec<JoinId>,
     to_offer: Vec<LaneKey>,
     draining: bool,
     counters: Counters,
@@ -248,19 +235,13 @@ impl State {
             strict: config.durability == super::config::Durability::Strict,
             memory_limit: config.memory.resolved_limit(),
             slots: Slots::default(),
-            lanes: HashMap::new(),
+            routing: Routing::default(),
             wheel: Wheel::default(),
             producers: Producers::default(),
             slot_bytes: 0,
             sessions: HashMap::new(),
-            joins: HashMap::new(),
-            channel_joins: HashMap::new(),
-            type_joins: HashMap::new(),
-            typed_lanes: HashMap::new(),
-            next_order: 0,
             subscribers: Subscribers::default(),
             awaiting: VecDeque::new(),
-            to_fill: Vec::new(),
             to_offer: Vec::new(),
             draining: false,
             counters: Counters::default(),
@@ -414,6 +395,11 @@ impl State {
         key
     }
 
+    /// Whether other connections may see the event now (Strict, 2.7).
+    fn visible(&self, slot: &slots::Slot) -> bool {
+        !(self.strict && slot.fixed.durable && slot.fixed.visible_from > self.durable)
+    }
+
     /// The commit number a send about this slot must wait for under Strict.
     fn gate_for(&self, index: Index) -> Option<u64> {
         let slot = self.slots.get(index)?;
@@ -422,8 +408,12 @@ impl State {
 
     /// Opens a connection. Its first message is `Welcome`, or `Bye`.
     pub fn open(&mut self, session: SessionId, hello: Hello) {
+        self.open_with_body_limit(session, hello, usize::MAX);
+    }
+
+    pub(super) fn open_with_body_limit(&mut self, session: SessionId, hello: Hello, max_body: usize) {
         let credential = self.names.adopt(&hello.credential);
-        self.sessions.insert(session, Session { role: hello.role, credential: credential.clone(), producer: None, acks: hello.acks, channels: HashSet::new(), joins: Vec::new(), faults: 0 });
+        self.sessions.insert(session, Session { role: hello.role, max_body: max_body as u64, credential: credential.clone(), producer: None, acks: hello.acks, channels: HashSet::new(), faults: 0 });
         let mut resume = 0;
         let mut superseded = false;
         let mut gate = None;
@@ -478,9 +468,7 @@ impl State {
         for channel in &gone.channels {
             self.subscribers.remove(channel, session);
         }
-        for join in gone.joins {
-            self.part(session, join, unwritten);
-        }
+        self.part(session, unwritten);
         if let Some(id) = gone.producer {
             self.producers.detach(&id, session, self.now);
         }
@@ -490,25 +478,30 @@ impl State {
     /// Applies one call from `session`. A call from a connection that is no
     /// longer open has nobody to answer and is dropped.
     pub fn call(&mut self, session: SessionId, call: Call) {
+        self.receive(session, ReceivedCall::Call(call));
+    }
+
+    pub(super) fn receive(&mut self, session: SessionId, received: ReceivedCall) {
+        let (call, spooled) = match received {
+            ReceivedCall::Call(call) => (call, Vec::new()),
+            ReceivedCall::CompleteSpooled { seq, id, worker, follow_ups, spooled } => (Call::Complete { seq, id, worker, follow_ups }, spooled),
+        };
         let Some((role, credential, producer)) = self.sessions.get(&session).map(|open| (open.role, open.credential.clone(), open.producer)) else { return };
-        let fits = matches!(
-            (role, &call),
-            (Role::Produce, Call::Register { seq: Some(_), .. } | Call::Delete { .. })
-                | (Role::Work, Call::Register { seq: None, .. } | Call::Join { .. } | Call::Window { .. } | Call::Complete { .. } | Call::Extend { .. } | Call::Release { .. } | Call::Claim { .. })
-                | (Role::Observe, Call::Subscribe { .. } | Call::Unsubscribe { .. } | Call::Stats { .. } | Call::Drain { .. })
-        );
-        if !fits {
+        let (sender, sequenced, request) = match &call {
+            Call::Register { seq: Some(seq), .. } | Call::Delete { seq, .. } => (Role::Produce, Some(*seq), None),
+            Call::Complete { seq, .. } => (Role::Work, Some(*seq), None),
+            Call::Join { req, .. } | Call::Candidates { req, .. } | Call::ClaimCandidate { req, .. } | Call::Claim { req, .. } => (Role::Work, None, Some(*req)),
+            Call::Register { seq: None, .. } | Call::Window { .. } | Call::Extend { .. } | Call::Release { .. } => (Role::Work, None, None),
+            Call::Subscribe { req, .. } | Call::Unsubscribe { req, .. } | Call::Stats { req } | Call::Drain { req } => (Role::Observe, None, Some(*req)),
+        };
+        if sender != role {
             self.fault(session, FaultKind::Malformed, "this call is not one this connection's role sends");
-            if let Some(req) = answered(&call) {
+            if let Some(req) = request {
                 self.send(session, Outbound::Refused { req, reason: Refusal::Malformed }, None);
             }
             return;
         }
         // Sequenced calls: drop retransmissions, close on a gap.
-        let sequenced = match &call {
-            Call::Register { seq: Some(seq), .. } | Call::Delete { seq, .. } | Call::Complete { seq, .. } => Some(*seq),
-            _ => None,
-        };
         let mut numbered = None;
         if let (Some(seq), Some(id)) = (sequenced, producer) {
             let applied = self.producers.entries.get(&id).map_or(0, |producer| producer.applied);
@@ -531,8 +524,10 @@ impl State {
             Call::Register { event, .. } => self.register(session, role, &credential, event),
             Call::Delete { id, result, key, .. } => self.delete(session, &credential, id, result, key),
             Call::Join { req, worker, channel, types, lease_ms, dispatch } => self.join(session, &credential, req, worker, channel, types, lease_ms, dispatch),
+            Call::ClaimCandidate { req, join, id, key } => self.claim_candidate(session, &credential, req, join, id, key),
+            Call::Candidates { req, join, after, limit } => self.candidates(session, &credential, req, join, after, limit),
             Call::Window { join, count, bytes } => self.window(session, join, count, bytes),
-            Call::Complete { id, worker, follow_ups, spooled, .. } => self.complete(session, &credential, id, worker, follow_ups, spooled),
+            Call::Complete { id, worker, follow_ups, .. } => self.complete(session, &credential, id, worker, follow_ups, spooled),
             Call::Extend { id, worker } => self.extend(session, id, worker),
             Call::Release { id, worker, delay_ms, failed } => self.give_back(session, &credential, id, worker, delay_ms, failed),
             Call::Claim { req, id, worker, lease_ms } => self.claim(session, &credential, req, id, worker, lease_ms),
@@ -598,8 +593,8 @@ impl State {
     /// lanes that got events.
     fn settle(&mut self) {
         loop {
-            if let Some(join) = self.to_fill.pop() {
-                self.fill(&join);
+            if let Some(join) = self.routing.next_fill() {
+                self.fill_window(&join);
                 continue;
             }
             if self.to_offer.is_empty() {
@@ -609,7 +604,9 @@ impl State {
             lanes.sort();
             lanes.dedup();
             for lane in lanes {
-                self.offer(&lane);
+                if self.offer_to_windows(&lane) {
+                    self.signal_pending(&lane);
+                }
             }
         }
     }
@@ -623,14 +620,6 @@ fn allowed(grants: &Option<Grants>, credential: &Name, method: Method) -> bool {
     match grants {
         None => true,
         Some(grants) => grants.get(credential.as_str()).is_some_and(|grant| grant.allows(method)),
-    }
-}
-
-/// The request number of a call that is answered.
-fn answered(call: &Call) -> Option<u32> {
-    match call {
-        Call::Join { req, .. } | Call::Claim { req, .. } | Call::Subscribe { req, .. } | Call::Unsubscribe { req, .. } | Call::Stats { req } | Call::Drain { req } => Some(*req),
-        _ => None,
     }
 }
 

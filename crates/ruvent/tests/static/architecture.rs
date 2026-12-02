@@ -284,11 +284,25 @@ fn the_proxy_is_a_skeleton() {
     let manifest = std::fs::read_to_string(workspace_root().join("crates/ruvent-proxy/Cargo.toml")).unwrap();
     let dependencies = manifest.split("[dependencies]").nth(1).and_then(|rest| rest.split("[dev-dependencies]").next()).unwrap_or_default();
     let names: Vec<&str> = dependencies.lines().filter_map(|line| line.split(['=', '.']).next()).map(str::trim).filter(|name| !name.is_empty() && !name.starts_with('#')).collect();
-    assert_eq!(names, ["ruvent", "ruvent-client", "tokio"], "the proxy skeleton depends on the ledger, the SDK and the runtime only");
+    assert_eq!(names, ["ruvent-contract", "ruvent-client", "tokio"], "the proxy skeleton depends on the contract, the SDK and the runtime only");
 }
 
 fn only<'a>(sources: &'a [Source], needle: &str) -> Vec<(&'a str, usize)> {
     sources.iter().map(|source| (source.path.as_str(), source.count(needle))).filter(|(_, count)| *count > 0).collect()
+}
+
+/// Only the compatibility module may push an assignment. The SDK worker and
+/// its connection owner select candidates without opening a server window.
+#[test]
+fn the_worker_pull_path_does_not_open_windows_or_push_assignments() {
+    for source in workspace_library() {
+        if source.path.starts_with("ruvent/engine/state/") && source.path != "ruvent/engine/state/legacy_push.rs" {
+            assert_eq!(source.count("Outbound::Assign("), 0, "{} pushes work outside the legacy window module", source.path);
+        }
+        if source.path.starts_with("ruvent-client/worker/") || source.path.starts_with("ruvent-client/workline/") {
+            assert_eq!(source.count("Call::Window"), 0, "{} reintroduces server-side admission", source.path);
+        }
+    }
 }
 
 /// One writer task owns the log; the engine hands it one job at a time. The
@@ -316,11 +330,9 @@ fn the_engine_state_has_one_owner() {
     assert_eq!(only(&sources, "State::new("), [("engine/mod.rs", 1)]);
     assert_eq!(only(&sources, "tokio::spawn(core.run())"), [("engine/mod.rs", 1)]);
     // No lock guards shared state in the core: the engine task owns it.
-    assert_eq!(
-        only(&sources, "Mutex<"),
-        [("journal/spool/mod.rs", 1), ("methods/mod.rs", 2)],
-        "only the spool's reservations, shared by the connection owners; the client's table of calls waiting for an answer, and its sequence counter held while a numbered call is handed over"
-    );
+    assert_eq!(only(&sources, "Mutex<"), [("journal/spool/mod.rs", 1)], "only the spool's reservations are shared by connection owners");
+    let contract: Vec<_> = workspace_library().into_iter().filter(|file| file.path.starts_with("ruvent-contract/")).collect();
+    assert_eq!(only(&contract, "Mutex<"), [("ruvent-contract/methods.rs", 2)], "pending replies and numbered calls are synchronized in the client");
 }
 
 #[test]
@@ -378,10 +390,27 @@ fn names(lines: &[&str]) -> Vec<String> {
 #[test]
 fn runtime_dependencies_are_the_declared_set() {
     let manifest = std::fs::read_to_string(crate_root().join("Cargo.toml")).unwrap();
-    assert_eq!(names(&section(&manifest, "[dependencies]")), ["async-trait", "bytes", "crc32fast", "parking_lot", "tokio", "uuid"]);
+    assert_eq!(names(&section(&manifest, "[dependencies]")), ["async-trait", "bytes", "crc32fast", "parking_lot", "tokio", "ruvent-contract"]);
     for member in std::fs::read_dir(workspace_root().join("crates")).unwrap() {
         let manifest = std::fs::read_to_string(member.unwrap().path().join("Cargo.toml")).unwrap();
         assert_eq!(section(&manifest, "[lints]"), ["workspace = true"], "every crate takes the workspace's lint decisions");
+    }
+}
+
+/// Check resolved normal dependencies separately so defaults used by another
+/// workspace member or a test fixture cannot conceal an engine dependency.
+#[test]
+fn tcp_packages_build_without_the_engine() {
+    for package in ["ruvent-contract", "ruvent-protocol", "ruvent-client", "ruvent-proxy", "ruvent-graph"] {
+        let mut cargo = std::process::Command::new(env!("CARGO"));
+        cargo.current_dir(workspace_root()).args(["tree", "--locked", "--offline", "-p", package, "--edges", "normal", "--prefix", "none", "--format", "{p}"]);
+        if matches!(package, "ruvent-client" | "ruvent-proxy") {
+            cargo.arg("--no-default-features");
+        }
+        let tree = cargo.output().expect("run cargo tree");
+        assert!(tree.status.success(), "{package}: {}", String::from_utf8_lossy(&tree.stderr));
+        let packages = String::from_utf8(tree.stdout).unwrap();
+        assert!(packages.lines().all(|line| line.split_whitespace().next() != Some("ruvent")), "{package} pulls in the engine:\n{packages}");
     }
 }
 

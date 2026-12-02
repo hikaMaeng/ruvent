@@ -29,8 +29,10 @@ let worker = Worker::builder(local, &servers)
     }))
     .start();
 // …
-worker.shutdown().await;   // 창 0 → 유예 → 남은 실행은 실패 아님으로 반환
+worker.shutdown().await;   // 새 착수 중단 → 종료 유예 → 남은 실행 반환
 ```
+
+TCP 워커를 업데이트할 때는 연결할 이벤트 서버부터 교체한다. 새 SDK 워커는 연결 때 `WORK_PULL` 지원을 확인한다. 구판 서버에서 `Worker::refused()`가 `Version`을 돌려주면 서버를 업데이트한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
 
 ## 이벤트 서버
 

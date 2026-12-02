@@ -85,3 +85,5 @@ while let Some(event) = events.recv().await {
 
 [`Member::subscribe`]: src/fanout/mod.rs
 [`Health`]: src/health/mod.rs
+
+TCP만 쓰는 앱은 Cargo.toml에서 `ruvent-proxy` 의존성에 `default-features = false`를 지정하면 엔진과 저널을 빌드하지 않는다. 프로세스 안에서 `Local`로 엔진에 연결할 때는 기본 기능인 `local`을 켠다.

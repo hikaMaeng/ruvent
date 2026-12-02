@@ -8,12 +8,21 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["local"]
+local = ["ruvent-client/local"]
+
 [dependencies]
-ruvent.workspace = true
+ruvent-contract.workspace = true
 ruvent-client.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+ruvent.workspace = true
 parking_lot.workspace = true
 # The acceptance tests run a real event server over TCP.
 ruvent-server = { path = "../ruvent-server" }
+
+[[test]]
+name = "fanout"
+required-features = ["local"]

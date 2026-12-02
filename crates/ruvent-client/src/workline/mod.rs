@@ -5,15 +5,17 @@
 //!
 //! | state | key | scope | lifetime | bound | cleared by |
 //! | --- | --- | --- | --- | --- | --- |
-//! | live link and joins | join request number ↔ the owner's service index | one connection | welcome ~ disconnection | the services | the owner ([`WorkLine::down`]) |
-//! | completion buffer | (server, seq) | work line | handed over ~ `Committed` | S8 bytes; past it completions are held unnumbered (the server frees no window slot until it has them, so at most the window) | `Committed`, `Welcome.resume` |
+//! | live link and requests | request number → join, candidate query or claim | one connection | welcome ~ disconnection | one query per service plus reserved slots and joins | the owner ([`WorkLine::down`]) |
+//! | completion buffer | (server, seq) | work line | handed over ~ `Committed` | S8 bytes; past it further completions are held and the worker suspends new claims on this line | `Committed`, `Welcome.resume` |
 
 use crate::buffer::Unacked;
 use crate::line::Line;
-use ruvent::{Call, Envelope, EventId, Link, Welcome, WorkerId};
+use ruvent_contract::{Call, Envelope, EventId, Link, Welcome, WorkKey, WorkerId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 /// A completion, numbered when it enters the buffer.
 #[derive(Clone)]
@@ -26,7 +28,7 @@ pub(crate) struct Completion {
 
 impl Completion {
     fn call(&self, seq: u64) -> Call {
-        Call::Complete { seq, id: self.id, worker: self.worker, follow_ups: self.follow_ups.clone(), spooled: Vec::new() }
+        Call::Complete { seq, id: self.id, worker: self.worker, follow_ups: self.follow_ups.clone() }
     }
 
     fn bytes(&self) -> u64 {
@@ -34,18 +36,39 @@ impl Completion {
     }
 }
 
+pub(crate) enum Request {
+    Join(usize),
+    Candidates { service: usize, after: Option<WorkKey>, limit: u32 },
+    Claim { service: usize, id: EventId, key: WorkKey, bytes: u64 },
+}
+
+/// The actor can issue discovery and acquisition requests to other servers
+/// while this connection's writer is backpressured. The service slots bound
+/// queued claims, and each join permits one candidate query at a time.
+struct Requests {
+    calls: mpsc::UnboundedSender<Call>,
+    writer: JoinHandle<()>,
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        self.writer.abort();
+    }
+}
+
 pub(crate) struct Live {
+    requests: Requests,
     pub epoch: u64,
     pub link: Arc<dyn Link>,
-    /// Joins asked and not yet answered: request number → the owner's service index.
-    pub asked: HashMap<u32, usize>,
+    /// Outstanding requests on this connection, keyed by the wire request number.
+    pub asked: HashMap<u32, Request>,
     /// Joins in effect: service index → the join's name (its `Join`'s req), and back.
     pub joins: HashMap<usize, u32>,
     pub services: HashMap<u32, usize>,
 }
 
 pub(crate) struct WorkLine {
-    _line: Line,
+    pub line: Line,
     pub live: Option<Live>,
     buffer: Unacked<Completion>,
     held: VecDeque<Completion>,
@@ -59,7 +82,7 @@ fn millis(duration: Duration) -> u64 {
 
 impl WorkLine {
     pub(crate) fn new(line: Line, limit: u64) -> Self {
-        WorkLine { _line: line, live: None, buffer: Unacked::new(), held: VecDeque::new(), limit, next_req: 1 }
+        WorkLine { line, live: None, buffer: Unacked::new(), held: VecDeque::new(), limit, next_req: 1 }
     }
 
     /// Welcomed: drop what the server applied, send the rest again (2.9
@@ -67,7 +90,18 @@ impl WorkLine {
     pub(crate) async fn up(&mut self, epoch: u64, link: Arc<dyn Link>, welcome: &Welcome) {
         let _ = self.buffer.resume(welcome.resume);
         let resend: Vec<Call> = self.buffer.iter().map(|entry| entry.item.call(entry.seq)).collect();
-        self.live = Some(Live { epoch, link: link.clone(), asked: HashMap::new(), joins: HashMap::new(), services: HashMap::new() });
+        let (calls, mut queue) = mpsc::unbounded_channel();
+        let transport = link.clone();
+        let reconnect = self.line.reconnect.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(call) = queue.recv().await {
+                if transport.send(call).await.is_err() {
+                    reconnect.send_replace(epoch);
+                    break;
+                }
+            }
+        });
+        self.live = Some(Live { requests: Requests { calls, writer }, epoch, link: link.clone(), asked: HashMap::new(), joins: HashMap::new(), services: HashMap::new() });
         for call in resend {
             if link.send(call).await.is_err() {
                 return;
@@ -96,27 +130,67 @@ impl WorkLine {
     }
 
     /// Joins `channel` (`None`: every channel) for `types` as `worker`; the answer names `index`.
-    pub(crate) async fn join(&mut self, index: usize, worker: WorkerId, selection: crate::worker::Selection, lease: Duration, dispatch: bool) {
+    pub(crate) fn join(&mut self, index: usize, worker: WorkerId, selection: crate::worker::Selection, lease: Duration, dispatch: bool) {
         let crate::worker::Selection { channel, types } = selection;
-        let req = self.next_req;
-        self.next_req = self.next_req.wrapping_add(1).max(1);
-        let Some(live) = &mut self.live else { return };
-        live.asked.insert(req, index);
-        let _ = live.link.send(Call::Join { req, worker, channel, types, lease_ms: millis(lease), dispatch }).await;
+        self.ask(Request::Join(index), |req| Call::Join { req, worker, channel, types, lease_ms: millis(lease), dispatch });
     }
 
-    /// The service index a `Joined` or `Refused` answers. With `joined`, the
-    /// join is in effect under the name `req`.
-    pub(crate) fn answered(&mut self, req: u32, joined: bool) -> Option<usize> {
+    pub(crate) fn ask(&mut self, request: Request, call: impl FnOnce(u32) -> Call) {
+        let Some(live) = &mut self.live else { return };
+        while live.asked.contains_key(&self.next_req) || live.services.contains_key(&self.next_req) {
+            self.next_req = self.next_req.wrapping_add(1).max(1);
+        }
+        let req = self.next_req;
+        self.next_req = self.next_req.wrapping_add(1).max(1);
+        live.asked.insert(req, request);
+        if live.requests.calls.send(call(req)).is_err() {
+            self.line.reconnect.send_replace(live.epoch);
+        }
+    }
+
+    pub(crate) fn take(&mut self, req: u32, matches: impl FnOnce(&Request) -> bool) -> Option<Request> {
         let live = self.live.as_mut()?;
-        let index = live.asked.remove(&req)?;
-        if joined {
+        if !matches(live.asked.get(&req)?) {
+            self.line.reconnect.send_replace(live.epoch);
+            return None;
+        }
+        live.asked.remove(&req)
+    }
+
+    /// At the shutdown deadline a server may already own a claim whose
+    /// confirmation is still in transit. Stop further writes before releasing it.
+    pub(crate) async fn cancel_claims(&mut self, worker: WorkerId) {
+        let Some(live) = &mut self.live else { return };
+        live.requests.writer.abort();
+        let _ = (&mut live.requests.writer).await;
+        for request in live.asked.drain().map(|(_, request)| request) {
+            if let Request::Claim { id, .. } = request {
+                let _ = live.link.send(Call::Release { id, worker, delay_ms: 0, failed: false }).await;
+            }
+        }
+    }
+
+    pub(crate) fn reconnect(&mut self) {
+        if let Some(live) = self.live.take() {
+            self.line.reconnect.send_replace(live.epoch);
+        }
+    }
+
+    pub(crate) fn joined(&mut self, index: usize, req: u32) {
+        if let Some(live) = &mut self.live {
             if let Some(old) = live.joins.insert(index, req) {
                 live.services.remove(&old);
             }
             live.services.insert(req, index);
         }
-        Some(index)
+    }
+
+    pub(crate) fn backpressured(&self) -> bool {
+        !self.held.is_empty() || (!self.buffer.is_empty() && self.buffer.bytes() >= self.limit)
+    }
+
+    pub(crate) fn has_claims(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.asked.values().any(|request| matches!(request, Request::Claim { .. })))
     }
 
     /// The name of the service's join on this connection, once it is in effect.

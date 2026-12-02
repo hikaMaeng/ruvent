@@ -2,7 +2,8 @@
 //! moves between lane and wheel (2.4). The server counts failures and never
 //! acts on the count: what to do after so many is the worker's (requirement 6).
 
-use super::slots::{Attempt, Index, Place, Slot};
+use super::lanes::ClaimEnd;
+use super::slots::{Index, Place, Slot};
 use super::wheel::Due;
 use super::State;
 use crate::engine::config::Method;
@@ -89,7 +90,7 @@ impl State {
         if !self.allowed(credential, Method::Complete) {
             return self.fault(session, FaultKind::Forbidden, "the credential may not release");
         }
-        if self.end_attempt(index).is_none() {
+        if !self.end_attempt(index, ClaimEnd::Released) {
             return;
         }
         let Some(slot) = self.slots.get_mut(index) else { return };
@@ -114,10 +115,7 @@ impl State {
     /// A closed connection's assignment that was never fully written goes back
     /// at once, its failure count unchanged (2.4).
     pub(super) fn release_unwritten(&mut self, index: Index) {
-        if self.slots.get(index).and_then(|slot| slot.attempt()).is_none() {
-            return;
-        }
-        if self.end_attempt(index).is_none() {
+        if !self.end_attempt(index, ClaimEnd::Released) {
             return;
         }
         let Some(slot) = self.slots.get(index) else { return };
@@ -131,9 +129,8 @@ impl State {
     /// The lease ran out: the event waits again in its place, one failure
     /// more, and the join's window closes (2.4).
     fn reclaim(&mut self, index: Index) {
-        let Some(attempt) = self.end_attempt(index) else { return };
-        if let Some(join) = attempt.join.as_ref().and_then(|join| self.joins.get_mut(join)) {
-            join.count = 0;
+        if !self.end_attempt(index, ClaimEnd::Expired) {
+            return;
         }
         self.counters.reclaimed += 1;
         let Some(slot) = self.slots.get_mut(index) else { return };
@@ -146,26 +143,14 @@ impl State {
     }
 
     /// Ends the attempt at `index`: the join gets its room back. The slot is left with no place; the caller gives it one.
-    fn end_attempt(&mut self, index: Index) -> Option<Attempt> {
-        let attempt = self.slots.get(index)?.attempt()?.clone();
-        self.unclaim(index, &attempt);
-        if let Some(slot) = self.slots.get_mut(index) {
-            slot.place = Place::Waiting;
+    fn end_attempt(&mut self, index: Index, reason: ClaimEnd) -> bool {
+        let Some(slot) = self.slots.get_mut(index) else { return false };
+        let Some(attempt) = slot.attempt() else { return false };
+        if let Some(id) = attempt.join {
+            self.routing.release_claim(&id, index, slot.len(), reason);
         }
-        Some(attempt)
-    }
-
-    /// Takes an attempt off its join.
-    fn unclaim(&mut self, index: Index, attempt: &Attempt) {
-        let Some(len) = self.slots.get(index).map(Slot::len) else { return };
-        if let Some(join_id) = &attempt.join {
-            if let Some(join) = self.joins.get_mut(join_id) {
-                join.claimed = join.claimed.saturating_sub(1);
-                join.claimed_bytes = join.claimed_bytes.saturating_sub(len);
-                join.attempts.remove(&index);
-                self.to_fill.push(*join_id);
-            }
-        }
+        slot.place = Place::Waiting;
+        true
     }
 
     /// Takes an event out of whatever holds it — lane, wheel, attempt —
@@ -174,14 +159,13 @@ impl State {
         let Some(slot) = self.slots.get(index) else { return };
         let (place, lane, key) = (slot.place.clone(), slot.lane(), slot.fixed.key);
         match place {
-            Place::Waiting => {
-                if let Some(found) = self.lanes.get_mut(&lane) {
-                    found.queue.remove(&key);
-                }
-                self.tidy(&lane);
-            }
+            Place::Waiting => self.routing.remove_waiting(&lane, &key),
             Place::Delayed { .. } => {}
-            Place::Claimed(attempt) => self.unclaim(index, &attempt),
+            Place::Claimed(attempt) => {
+                if let Some(id) = attempt.join {
+                    self.routing.release_claim(&id, index, slot.len(), ClaimEnd::Released);
+                }
+            }
         }
     }
 
@@ -203,9 +187,9 @@ impl State {
         if let Some(slot) = self.slots.get_mut(index) {
             slot.place = Place::Waiting;
         }
-        self.lane_mut(&lane).queue.insert(key, index);
+        self.routing.enqueue(&lane, key, index);
         let gate = self.gate_for(index);
-        for session in self.subscribers.of(&channel, false) {
+        for session in self.subscribers.of(&channel, std::iter::empty()) {
             self.send(session, Outbound::Notice(notice.clone()), gate);
         }
         match gate {

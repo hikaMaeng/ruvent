@@ -273,7 +273,7 @@ async fn streamed_follow_up_bodies_go_out_from_disk_and_survive_a_restart() {
         let first = spool(&engine, b"a body received to disk").await;
         let second = spool(&engine, b"another body received to disk").await;
         let follow_ups = vec![Envelope::claimable(ch(labels[0]), 1, Bytes::new()), Envelope::claimable(ch(labels[1]), 1, Bytes::new())];
-        session.call(Call::Complete { seq: 1, id: assignment.event.id, worker: WORKER, follow_ups, spooled: vec![(0, first), (1, second)] }).await.unwrap();
+        session.complete_spooled(1, assignment.event.id, WORKER, follow_ups, vec![(0, first), (1, second)]).await.unwrap();
         loop {
             if let Some(Outbound::Committed { seq: 1 }) = out.recv().await {
                 break;

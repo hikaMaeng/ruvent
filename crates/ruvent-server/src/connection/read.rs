@@ -1,14 +1,14 @@
 //! The read task: records → calls.
 //!
 //! A record's head comes first. Its body is read into its own buffer —
-//! except a work connection's follow-up body under memory pressure, which is
+//! except a work connection's claimable follow-up body under memory pressure, which is
 //! streamed to disk through the spool (2.6, items 4 and 5). A work connection
 //! never stops reading: the completions that free memory arrive on it. A
 //! production connection stops only while the engine says so
 //! (`Session::reading`): one that kept writing to a paused root past its
 //! allowance (S14). Connections that follow `Paused` are never stopped.
 
-use ruvent::{Engine, Role, Session, Spooled};
+use ruvent::{Call, Engine, Kind, Role, Session, Spooled};
 use ruvent_protocol::records::FOLLOW_UP;
 use ruvent_protocol::{Body, Decoder, Message, ProtocolError, RawRecord, RecordReader};
 use std::io;
@@ -38,11 +38,13 @@ pub(super) struct Reading {
     role: Role,
     closing: watch::Receiver<bool>,
     spool_piece: usize,
+    /// Body locations for the completion currently being received.
+    spooled: Vec<(u32, Spooled)>,
 }
 
 impl Reading {
     pub(super) fn new(reader: RecordReader<OwnedReadHalf>, decoder: Decoder, session: Arc<Session>, engine: Engine, role: Role, closing: watch::Receiver<bool>, spool_piece: usize) -> Self {
-        Reading { reader, decoder, session, engine, role, closing, spool_piece: spool_piece.max(1) }
+        Reading { reader, decoder, session, engine, role, closing, spool_piece: spool_piece.max(1), spooled: Vec::new() }
     }
 
     /// Applies calls until the peer stops, a record is refused, or the owner
@@ -69,25 +71,30 @@ impl Reading {
             Err(error) => return Err(broken(error)),
         };
         let carries = self.decoder.admit(&raw).map_err(ReadEnd::Protocol)?;
-        let body = if !carries || raw.body_len == 0 {
-            Body::None
-        } else if raw.tag == FOLLOW_UP && self.role == Role::Work && self.to_disk(&raw)? {
-            Body::Spooled(self.spool(raw.body_len).await.map_err(|_| ReadEnd::Broken)?)
+        let message = if raw.tag == FOLLOW_UP && raw.body_len > 0 && self.role == Role::Work && self.to_disk(&raw)? {
+            let body = self.spool(raw.body_len).await.map_err(|_| ReadEnd::Broken)?;
+            let (position, message) = self.decoder.decode_streamed_follow_up(&raw, body.at.len).map_err(ReadEnd::Protocol)?;
+            self.spooled.push((position, body));
+            message
         } else {
-            Body::Bytes(self.reader.body(raw.body_len).await.map_err(broken)?)
+            let body = if carries && raw.body_len > 0 { Body::Bytes(self.reader.body(raw.body_len).await.map_err(broken)?) } else { Body::None };
+            self.decoder.decode(&raw, body).map_err(ReadEnd::Protocol)?
         };
-        match self.decoder.decode(&raw, body).map_err(ReadEnd::Protocol)? {
+        match message {
+            Some(Message::Call(Call::Complete { seq, id, worker, follow_ups })) if !self.spooled.is_empty() => {
+                self.session.complete_spooled(seq, id, worker, follow_ups, std::mem::take(&mut self.spooled)).await.map_err(|_| ReadEnd::Released)
+            }
             Some(Message::Call(call)) => self.session.call(call).await.map_err(|_| ReadEnd::Released),
             Some(_) => Err(ReadEnd::Protocol(ProtocolError::WrongDirection(raw.tag))),
             None => Ok(()),
         }
     }
 
-    /// Whether this follow-up's body goes to disk (2.6): the engine decides
-    /// from the memory in use. The head is checked first.
+    /// Claimable follow-ups may reference a body on disk. A dispatch carries
+    /// its payload in memory for delivery to subscribers.
     fn to_disk(&self, raw: &RawRecord) -> Result<bool, ReadEnd> {
-        self.decoder.follow_up(raw).map_err(ReadEnd::Protocol)?;
-        Ok(self.engine.body_to_disk(u64::from(raw.body_len)))
+        let event = self.decoder.follow_up(raw).map_err(ReadEnd::Protocol)?;
+        Ok(event.kind == Kind::Claimable && self.engine.body_to_disk(u64::from(raw.body_len)))
     }
 
     /// Streams the next `len` body bytes from the socket into the spool, a
@@ -134,8 +141,9 @@ fn broken(error: io::Error) -> ReadEnd {
 /// aborts it).
 pub(super) async fn run(mut reading: Reading, ended: oneshot::Sender<ReadEnd>) {
     let outcome = reading.calls().await;
-    let Reading { mut reader, session, .. } = reading;
-    drop(session);
+    let Reading { mut reader, session, decoder, spooled, .. } = reading;
+    // Release any unfinished completion and its spool pins before draining the socket.
+    drop((session, decoder, spooled));
     let discard = matches!(outcome, ReadEnd::Released | ReadEnd::Protocol(_));
     let _ = ended.send(outcome);
     if discard {

@@ -45,25 +45,26 @@ cargo run -p ruvent-server --release -- crates/ruvent-server/server.example.json
 | 역할 | 읽기 | 쓰기 |
 | --- | --- | --- |
 | 생산 | 멈추지 않는다. 서버는 생산자를 정지시키지 않는다(계획 9.15) | 누적 `Committed`는 대기열에 하나만 둔다(새 것이 아직 쓰지 않은 것을 덮는다) |
-| 작업 | 멈추지 않는다. 메모리가 고수위면 후속 본문을 스풀로 디스크에 흘려 읽는다(2.6 4·5번) | `Assign`은 쓰기를 시작할 때 남은 lease를 싣는다. 그때 이미 lease가 지났으면 보내지 않는다(명시 착수의 답은 `Refused{missing}`). 발송·통지 바이트는 `unsent`(S7)로 묶는다 |
+| 작업 | 멈추지 않는다. 착수용 후속 본문이 메모리 고수위에 닿으면 스풀로 기록한다. 발송용 본문은 메모리로 받는다(2.6 4·5번) | `Assign`은 쓰기를 시작할 때 남은 lease를 싣는다. 그때 이미 lease가 지났으면 보내지 않는다(명시 착수의 답은 `Refused{missing}`). 발송·통지 바이트는 `unsent`(S7)로 묶는다 |
 | 관찰 | 들어오는 것은 작다 | 미송신 바이트가 `unsent`(S7)를 넘으면 `Bye{slow}` |
 
 * 수신: 레코드 머리를 먼저 읽고, 본문은 그 이벤트의 버퍼로 바로 받는다(`direct` 이상은 소켓에서 직접).
   프레임 전체를 먼저 할당하지 않는다.
+* `WORK_PULL` 작업 연결은 후보 목록과 착수 응답의 미송신 바이트를 센다. 송신 예산에 이르면 현재 쓰기를 마칠 때까지 그 연결의 엔진 응답을 더 꺼내지 않는다. 본문 하나가 예산보다 커도 전송이 진행된다.
 * 송신: 연결별 머리와 공유 본문을 벡터 쓰기로 보낸다. `inline` 미만 본문만 머리 버퍼에 복사한다.
 * `Fault`는 (연결, 종류)마다 처음 한 번만 보낸다. 읽을 수 없는 레코드는 `Fault{malformed}` + `Bye{protocol}`.
 * 모든 `Bye` 뒤에는 단계로 닫는다: 남은 것을 쓰고 → 쓰기 쪽만 닫고 → 상대가 닫을 때까지 읽어 버리고 → 닫는다.
-  상대가 닫지 않으면 `close_ms`에 닫는다. 연결이 닫힐 때 쓰기를 끝내지 못한 `Assign`의 이벤트 id를 엔진에 넘겨
+  상대가 닫지 않으면 `close_ms`에 닫는다. 연결이 닫힐 때 쓰기를 끝내지 못한 `Claimed` 또는 기존 `Assign`의 이벤트 id를 엔진에 넘겨
   곧바로 대기로 되돌린다(실패 횟수 그대로).
 * 모든 소켓에 TCP keepalive를 건다. 리눅스는 `TCP_USER_TIMEOUT`도 건다. 앱 타이머는 없다.
-* v1 클라이언트의 hello는 첫 바이트로 알아보고 v1 형식의 `Bye`로 거절한다. v5가 아닌 다른 버전(v2~v4 포함)은 `Bye{version}`.
+* v1 클라이언트의 hello는 첫 바이트로 알아보고 v1 형식의 `Bye`로 거절한다. v6 이전 버전(v2~v5)은 `Bye{version}`.
 
 ## 내리는 순서 (`serve`, 계획 2.8, B22)
 
 1. 수신을 멈춘다.
 2. `Engine::drain`: 생산 연결마다 최종 `Committed` → `Bye{draining}` → 단계로 닫기. 새 생산 연결은 거절된다.
-3. 작업·관찰 연결에 `Bye{draining}`. 쓰기를 시작하지 않은 `Assign`은 대기로 돌아간다.
-4. 모든 연결이 엔진에 닫힘을 넘기면 곧바로 `Engine::shutdown`(멈춘 장부의 체크포인트). 다 쓴 `Assign`은
+3. 작업·관찰 연결에 `Bye{draining}`. 쓰기를 시작하지 않은 `Claimed`와 `Assign`의 이벤트는 대기로 돌아간다.
+4. 모든 연결이 엔진에 닫힘을 넘기면 곧바로 `Engine::shutdown`(멈춘 장부의 체크포인트). 착수 응답을 다 쓴 이벤트는
    착수 상태로 재기동을 넘는다. 늦게 닫는 피어가 그사이 재접속 유예를 넘겨 착수를 회수시키지 못한다.
 5. 남은 단계로 닫기가 끝날 때까지(각각 `close_ms` 이내) 기다린다.
 
@@ -77,7 +78,7 @@ cargo run -p ruvent-server --release -- crates/ruvent-server/server.example.json
 | `src/config/` | JSON 설정 → `EngineConfig`·권한표·자격 목록·`ServerOptions` |
 | `src/connection/mod.rs` | `serve`(수신과 내리는 순서), 접속 하나의 조립, `ServerOptions` |
 | `src/connection/handshake.rs` | 첫 레코드 `Hello`, v1 알아보기, 토큰 → 자격 |
-| `src/connection/read.rs` | 읽기 태스크: 머리 → 본문(메모리 또는 스풀) → `Session::call` |
+| `src/connection/read.rs` | 읽기 태스크: 머리 → 본문(메모리 또는 스풀) → `Session::call` 또는 `Session::complete_spooled` |
 | `src/connection/write.rs` | 소유자: 엔진의 `Outbound` → 미송신 대기열 → 벡터 쓰기, 연결 끝의 처리 |
 | `src/connection/unsent/` | 미송신 대기열(순수 상태): 누적 확인 접기, `Fault` 첫 1회, 바이트 상한 |
 | `src/connection/close.rs` | 단계로 닫기와 닫기 기한, 핸드셰이크에서의 거절 |

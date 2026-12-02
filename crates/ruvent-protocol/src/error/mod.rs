@@ -1,6 +1,6 @@
 //! Why a record was refused.
 
-use ruvent::envelope::codec::Malformed;
+use ruvent_contract::envelope::codec::Malformed;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

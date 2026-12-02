@@ -1,45 +1,18 @@
-//! The worker (2.4, 2.9): one work connection per server, the services'
-//! joins on each, windows over the servers by the one rule of
-//! [`windows`], automatic extension, the run limit, and the three ends of a
-//! handler.
+//! The worker joins each server to discover waiting events. It reserves a
+//! service slot before claiming a candidate and starts the handler only after
+//! the server grants that claim. Pending claims and running handlers share
+//! the service's limit across all servers.
 //!
-//! ```text
-//! Assign ─► book: run or overflow (give back at once, failed: no)
-//!   run ─► handler under the run limit ─► Ok: Complete(follow-ups) | Retry: Release{delay, failed}
-//!   meanwhile: Extend at half the lease (one sleep to the earliest due)
-//! run end ─► book.ended: Window changes first, then the completion
-//! ```
-//!
-//! * **Restarts and reconnections.** Runs go on. After a reconnection the
-//!   line sends again what was not acknowledged (completions kept through the
-//!   restart), joins again, extends every run of that server (so the attempt
-//!   belongs to the new connection's join, 2.4) and only then says its window.
-//!   A restart does not raise any failure count.
-//! * **No retry limit here.** The SDK never counts failures and never
-//!   completes without running the handler: the server's `isolate_after` is
-//!   the one limit (B6).
-//! * **Shutdown** ([`Worker::shutdown`]): every window to 0; assignments that
-//!   arrive after that are given back (`failed: false`); running handlers get
-//!   the shutdown grace; past it they are cut off and given back
-//!   (`failed: false`, so a deploy never counts against an event).
-//! * Dropping a [`Worker`] without [`Worker::shutdown`] is a crash: every
-//!   task stops at once and the connections close.
-//!
-//! State (2.10, SDK):
-//!
-//! | state | key | scope | lifetime | bound | cleared by |
-//! | --- | --- | --- | --- | --- | --- |
-//! | producer id, nonce, next number | (server, work) | process | start ~ drop | servers | SDK |
-//! | completion buffer | (server, seq) | work line | handed over ~ `Committed` | S8 (`workline`) | SDK (acknowledgement) |
-//! | server list and lines | server address | process | while listed | servers | SDK (list changes) |
-//! | reconnection back-off | server | line | disconnection ~ welcome | servers | SDK ([`crate::line`]) |
-//! | execution slots | slot | worker service | the service's | P ([`Service::slots`]) | none |
-//! | per-server window book | (server, channel) → window, in flight, starving | worker service | `Join` ~ the server leaves | servers × channels | SDK ([`windows::Book`]) |
-//! | runs in flight | (server, event id) → run, extension due, lease end, run limit | worker | `Assign` ~ completion, release or run limit | P per service | SDK (run end, shutdown) |
+//! Handlers can emit events while running and finish with a completion or
+//! a release. Leases extend at half their duration. On reconnect the worker
+//! resends unacknowledged completions and extends its existing runs. During
+//! shutdown it stops claiming, gives handlers the configured grace period,
+//! and releases unfinished work without increasing its failure count.
 
 mod context;
 mod extend;
 mod handler;
+mod pull;
 mod run;
 mod service;
 mod shutdown;
@@ -47,6 +20,7 @@ pub mod windows;
 
 pub use context::{Context, EmitError};
 pub use handler::Retry;
+pub use pull::Admission;
 pub(crate) use service::Selection;
 pub use service::Service;
 
@@ -55,18 +29,19 @@ use crate::line::{Event, Line, Spec};
 use crate::link::Connector;
 use crate::producer::Producer;
 use crate::servers::{Server, ServerList};
-use crate::workline::{Completion, WorkLine};
+use crate::workline::{Completion, Request, WorkLine};
 use handler::HandlerFn;
 use parking_lot::Mutex;
-use ruvent::{Assignment, ByeReason, Call, Envelope, EventId, Hello, Name, Outbound, Refusal, WorkerId};
-use std::collections::{BTreeSet, HashMap};
+use pull::{Action, Pull};
+use ruvent_contract::{Assignment, ByeReason, Call, Envelope, EventId, Hello, Name, Outbound, Refusal, WorkerId};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
-use windows::{Arrival, Book, Change, Seat};
+use windows::Seat;
 
 /// Every value is a field with its default (chapter 8).
 #[derive(Clone, Debug)]
@@ -96,11 +71,19 @@ pub struct WorkerStats {
     /// `Release{failed: false}` and `Release{failed: true}` from handlers and limits.
     pub released_later: u64,
     pub released_failed: u64,
-    /// Assignments past the window, given back at once (crossings, 2.4).
+    /// Unexpected push assignments returned by this pull worker.
     pub overflow: u64,
-    /// `Window` frames sent.
+    /// Legacy push windows sent (zero for active-pull workers).
     pub windows: u64,
-    /// Joins a server refused.
+    /// Candidate queries issued, including continuation pages.
+    pub candidate_queries: u64,
+    /// Claims sent after reserving a service slot.
+    pub claim_requests: u64,
+    /// Candidate claims refused because another worker won or the event disappeared.
+    pub claim_misses: u64,
+    /// Malformed replies or unexpected refusals that required a new connection.
+    pub protocol_errors: u64,
+    /// Requests a server refused.
     pub refused: u64,
     /// Restarts noticed (`Welcome` with another server id or generation).
     pub restarts: u64,
@@ -137,15 +120,17 @@ struct Counters {
     released_later: AtomicU64,
     released_failed: AtomicU64,
     overflow: AtomicU64,
-    windows: AtomicU64,
+    candidate_queries: AtomicU64,
+    claim_requests: AtomicU64,
+    claim_misses: AtomicU64,
     refused: AtomicU64,
+    protocol_errors: AtomicU64,
     restarts: AtomicU64,
 }
 
 /// What a handle reads while the worker runs.
 struct Shared {
-    /// The window books, by service. Changed by the worker task only.
-    books: Mutex<Vec<(Name, Book<Server>)>>,
+    pulls: Mutex<Vec<(Name, Pull)>>,
     counters: Counters,
     refused: Mutex<Option<ByeReason>>,
 }
@@ -178,8 +163,8 @@ impl Builder {
 
     /// Starts connecting to every server. Returns at once.
     pub fn start(self) -> Worker {
-        let books = self.services.iter().map(|service| (service.label(), Book::new(service.slots))).collect();
-        let shared = Arc::new(Shared { books: Mutex::new(books), counters: Counters::default(), refused: Mutex::default() });
+        let pulls = self.services.iter().map(|service| (service.label(), Pull::new(service.slots, service.window_bytes))).collect();
+        let shared = Arc::new(Shared { pulls: Mutex::new(pulls), counters: Counters::default(), refused: Mutex::default() });
         let (commands, command_rx) = mpsc::channel(4);
         let (messages, message_rx) = mpsc::channel(1024);
         let mut hello = Hello::worker(&self.config.credential);
@@ -233,10 +218,14 @@ impl Worker {
         let _ = (&mut self.task).await;
     }
 
-    /// The window book of every service now: (channel, server, seat).
+    /// Legacy window counters. This worker never opens a push window.
     pub fn windows(&self) -> Vec<(Name, Server, Seat)> {
-        let books = self.shared.books.lock();
-        books.iter().flat_map(|(channel, book)| book.seats().iter().map(move |(server, seat)| (channel.clone(), server.clone(), *seat))).collect()
+        self.admission().into_iter().map(|(service, server, state)| (service, server, Seat { connected: state.connected, window: 0, in_flight: state.running as u32, starving: false })).collect()
+    }
+
+    /// Pull admission by service and server, including unconfirmed claims.
+    pub fn admission(&self) -> Vec<(Name, Server, Admission)> {
+        self.shared.pulls.lock().iter().flat_map(|(name, pull)| pull.diagnostics().map(move |(server, state)| (name.clone(), server.clone(), state))).collect()
     }
 
     pub fn stats(&self) -> WorkerStats {
@@ -248,13 +237,17 @@ impl Worker {
             released_later: load(&counters.released_later),
             released_failed: load(&counters.released_failed),
             overflow: load(&counters.overflow),
-            windows: load(&counters.windows),
+            windows: 0,
+            candidate_queries: load(&counters.candidate_queries),
+            claim_requests: load(&counters.claim_requests),
+            claim_misses: load(&counters.claim_misses),
             refused: load(&counters.refused),
+            protocol_errors: load(&counters.protocol_errors),
             restarts: load(&counters.restarts),
         }
     }
 
-    /// Why a server ended the worker's connections for good (`token`, `version`, `superseded`).
+    /// A permanent handshake refusal, including [`ByeReason::Version`] when a peer lacks work pull.
     pub fn refused(&self) -> Option<ByeReason> {
         *self.shared.refused.lock()
     }
@@ -267,8 +260,6 @@ struct Running {
     lease: Duration,
     /// When the next `Extend` is due.
     extend_at: Instant,
-    /// When the lease runs out unless extended (the local estimate).
-    lease_end: Instant,
     abort: AbortGuard,
 }
 
@@ -307,8 +298,11 @@ impl Actor {
         loop {
             if listed && self.shutting.is_none() {
                 let wanted = list.borrow_and_update().clone();
-                self.follow_list(&wanted, &events).await;
+                self.follow_list(&wanted, &events);
                 listed = false;
+            }
+            if self.shutting.is_none() {
+                self.pull();
             }
             if self.shutting.is_some() && self.settled() {
                 break;
@@ -324,11 +318,11 @@ impl Actor {
                 command = commands.recv() => match command {
                     Some(Command::Shutdown(done)) => {
                         self.done.push(done);
-                        self.begin_shutdown().await;
+                        self.begin_shutdown();
                     }
                     None => {
                         if self.shutting.is_none() {
-                            self.begin_shutdown().await;
+                            self.begin_shutdown();
                         }
                     }
                 },
@@ -346,41 +340,39 @@ impl Actor {
 
     /// Shutting down and nothing is left: no run, nothing unacknowledged.
     fn settled(&self) -> bool {
-        self.runs.is_empty() && self.lines.values().all(|line| line.settled() || line.live.is_none())
+        self.runs.is_empty() && self.lines.values().all(|line| (line.settled() && !line.has_claims()) || line.live.is_none())
     }
 
-    async fn follow_list(&mut self, wanted: &BTreeSet<Server>, events: &mpsc::Sender<Event>) {
+    fn follow_list(&mut self, wanted: &BTreeSet<Server>, events: &mpsc::Sender<Event>) {
         let gone: Vec<Server> = self.lines.keys().filter(|server| !wanted.contains(*server)).cloned().collect();
         for server in gone {
             self.lines.remove(&server);
-            for index in 0..self.services.len() {
-                let changes = self.shared.books.lock()[index].1.remove(&server);
-                self.send_windows(index, changes).await;
-            }
+            self.disconnected(&server);
         }
         for server in wanted {
             if self.lines.contains_key(server) {
                 continue;
             }
             let spec = Spec { server: server.clone(), hello: self.hello.clone(), connector: self.connector.clone(), reconnect: self.config.reconnect };
-            self.lines.insert(server.clone(), WorkLine::new(Line::spawn(spec, events.clone()), self.config.unacked_bytes));
-            for (_, book) in self.shared.books.lock().iter_mut() {
-                book.add(server.clone());
-            }
+            self.lines.insert(server.clone(), WorkLine::new(Line::requiring(spec, events.clone(), ruvent_protocol::features::WORK_PULL), self.config.unacked_bytes));
         }
     }
 
     async fn event(&mut self, event: Event) {
         match event {
-            Event::Up { server, epoch, link, welcome, restarted, .. } => {
+            Event::Up { server, line_id, epoch, link, welcome, restarted, .. } => {
+                if self.lines.get(&server).is_none_or(|line| line.line.id != line_id) {
+                    return;
+                }
                 if restarted {
                     self.shared.counters.restarts.fetch_add(1, Ordering::Relaxed);
                 }
-                let services: Vec<(usize, Selection, Duration)> = self.services.iter().enumerate().map(|(index, service)| (index, service.selection(), service.lease)).collect();
+                let services: Vec<(usize, Selection, Duration)> =
+                    self.services.iter().enumerate().filter(|(_, service)| !service.handlers.is_empty()).map(|(index, service)| (index, service.selection(), service.lease)).collect();
                 let Some(line) = self.lines.get_mut(&server) else { return };
                 line.up(epoch, link, &welcome).await;
                 for (index, selection, lease) in services {
-                    line.join(index, self.worker, selection, lease, false).await;
+                    line.join(index, self.worker, selection, lease, false);
                 }
             }
             Event::Message { server, epoch, message, .. } => {
@@ -394,53 +386,145 @@ impl Actor {
                 if !line.down(epoch) {
                     return;
                 }
-                for index in 0..self.services.len() {
-                    let changes = self.shared.books.lock()[index].1.disconnect(&server);
-                    self.send_windows(index, changes).await;
+                self.disconnected(&server);
+            }
+            Event::Fatal { server, line_id, reason } => {
+                if self.lines.get(&server).is_some_and(|line| line.line.id == line_id) {
+                    *self.shared.refused.lock() = Some(reason);
                 }
             }
-            Event::Fatal { reason, .. } => {
-                *self.shared.refused.lock() = Some(reason);
+        }
+    }
+
+    fn disconnected(&self, server: &Server) {
+        for (_, pull) in self.shared.pulls.lock().iter_mut() {
+            pull.disconnect(server);
+        }
+    }
+
+    fn pull(&mut self) {
+        let blocked: HashSet<_> = self.lines.iter().filter(|(_, line)| line.backpressured()).map(|(server, _)| server.clone()).collect();
+        for service in 0..self.services.len() {
+            // Completion and extension identify the worker and event, even
+            // when a newer registration moved the ID to a different service.
+            let actions = {
+                let mut pulls = self.shared.pulls.lock();
+                let (before, rest) = pulls.split_at_mut(service);
+                let ((_, current), after) = rest.split_first_mut().expect("registered service");
+                current.schedule(&blocked, |server, id| before.iter().chain(after.iter()).any(|(_, other)| other.holds(server, id)))
+            };
+            for (server, action) in actions {
+                let Some(line) = self.lines.get_mut(&server) else { continue };
+                match action {
+                    Action::Query { join, after, limit } => {
+                        self.shared.counters.candidate_queries.fetch_add(1, Ordering::Relaxed);
+                        line.ask(Request::Candidates { service, after, limit }, |req| Call::Candidates { req, join, after, limit });
+                    }
+                    Action::Claim { id, key, payload_bytes } => {
+                        let Some(join) = line.join_of(service) else { continue };
+                        self.shared.counters.claim_requests.fetch_add(1, Ordering::Relaxed);
+                        line.ask(Request::Claim { service, id, key, bytes: payload_bytes }, |req| Call::ClaimCandidate { req, join, id, key });
+                    }
+                }
             }
         }
     }
 
     async fn outbound(&mut self, server: Server, message: Outbound) {
+        let Some(line) = self.lines.get_mut(&server) else { return };
         match message {
             Outbound::Joined { req } => {
-                let Some(index) = self.lines.get_mut(&server).and_then(|line| line.answered(req, true)) else { return };
-                self.joined(&server, index).await;
+                if let Some(Request::Join(service)) = line.take(req, |request| matches!(request, Request::Join(_))) {
+                    line.joined(service, req);
+                    self.joined(&server, service).await;
+                }
+            }
+            Outbound::Candidates { req, events, more } => {
+                let Some(Request::Candidates { service, after, limit }) = line.take(req, |request| matches!(request, Request::Candidates { .. })) else { return };
+                let mut cursor = after;
+                let mut ids = HashSet::new();
+                let ordered = events.iter().all(|candidate| {
+                    let key = candidate.event.key;
+                    let advances = key.is_some() && key > cursor;
+                    cursor = key;
+                    advances && ids.insert(candidate.event.id) && self.services[service].selects(&candidate.event)
+                });
+                if !ordered || events.len() > limit as usize || (more && events.is_empty()) {
+                    self.protocol_error(&server);
+                } else {
+                    self.shared.pulls.lock()[service].1.page(&server, events, more);
+                }
+            }
+            Outbound::Claimed { req, assignment } => {
+                let request = line.take(req, |request| matches!(request, Request::Claim { .. }));
+                let Some(Request::Claim { service, id, key, bytes }) = request else { return };
+                let event = &assignment.event;
+                let valid = assignment.until > 0
+                    && event.id == id
+                    && event.key == Some(key)
+                    && event.worker == Some(self.worker)
+                    && event.payload.len() as u64 == bytes
+                    && self.services[service].selects(event);
+                if self.shutting.is_none() && valid && self.shared.pulls.lock()[service].1.confirmed(&server, id) {
+                    self.start_run(server, service, assignment);
+                } else {
+                    self.shared.pulls.lock()[service].1.finish(&server, id);
+                    if event.worker == Some(self.worker) && !self.runs.contains_key(&RunKey { server: server.clone(), id: event.id }) {
+                        line.tell(Call::Release { id: event.id, worker: self.worker, delay_ms: 0, failed: false }).await;
+                    }
+                }
             }
             Outbound::Refused { req, reason } => {
-                if let Some(line) = self.lines.get_mut(&server) {
-                    line.answered(req, false);
-                }
-                if reason != Refusal::Closed {
-                    self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+                let service = match line.take(req, |_| true) {
+                    Some(Request::Claim { service, id, .. }) => {
+                        self.shared.pulls.lock()[service].1.finish(&server, id);
+                        if matches!(reason, Refusal::Missing | Refusal::AlreadyClaimed) {
+                            self.shared.counters.claim_misses.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        service
+                    }
+                    Some(Request::Candidates { service, .. }) => service,
+                    Some(Request::Join(service)) if matches!(reason, Refusal::Malformed | Refusal::Overlap) => {
+                        self.shared.pulls.lock()[service].1.refuse(&server, reason);
+                        self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Some(Request::Join(service)) => service,
+                    None => return,
+                };
+                self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+                if reason == Refusal::Forbidden {
+                    self.shared.pulls.lock()[service].1.refuse(&server, reason);
+                } else {
+                    self.protocol_error(&server);
                 }
             }
-            Outbound::Assign(assignment) => self.assigned(server, assignment).await,
             Outbound::Pending { join } => {
-                let Some(index) = self.lines.get(&server).and_then(|line| line.service_of(join)) else { return };
-                let changes = self.shared.books.lock()[index].1.pending(&server);
-                self.send_windows(index, changes).await;
-            }
-            Outbound::Committed { seq } => {
-                if let Some(line) = self.lines.get_mut(&server) {
-                    line.committed(seq).await;
+                if let Some(service) = line.service_of(join) {
+                    self.shared.pulls.lock()[service].1.pending(&server);
                 }
             }
+            Outbound::Assign(assignment) => {
+                self.shared.counters.overflow.fetch_add(1, Ordering::Relaxed);
+                line.tell(Call::Release { id: assignment.event.id, worker: self.worker, delay_ms: 0, failed: false }).await;
+            }
+            Outbound::Committed { seq } => line.committed(seq).await,
+            Outbound::Bye(_) => self.disconnected(&server),
             _ => {}
         }
     }
 
-    /// The service whose join selects the event (at most one: the server refuses overlapping joins).
-    fn service(&self, event: &Envelope) -> Option<usize> {
-        self.services.iter().position(|service| service.selects(event))
+    fn protocol_error(&mut self, server: &Server) {
+        self.shared.counters.protocol_errors.fetch_add(1, Ordering::Relaxed);
+        if let Some(line) = self.lines.get_mut(server) {
+            line.reconnect();
+        }
+        self.disconnected(server);
     }
 
     /// The join took effect on a new connection: extend this server's runs of
-    /// the service there (the attempts move to this join), then say the window.
+    /// the service there before querying the initial candidate page.
     async fn joined(&mut self, server: &Server, index: usize) {
         let now = Instant::now();
         let mut extends = Vec::new();
@@ -448,7 +532,6 @@ impl Actor {
             if key.server == *server && run.service == index {
                 extends.push(Call::Extend { id: key.id, worker: self.worker });
                 run.extend_at = extend::due(now, run.lease, run.lease);
-                run.lease_end = now + run.lease;
             }
         }
         if let Some(line) = self.lines.get(server) {
@@ -456,36 +539,15 @@ impl Actor {
                 line.tell(call).await;
             }
         }
-        let changes = self.shared.books.lock()[index].1.connect(server);
-        self.send_windows(index, changes).await;
+        if let Some(join) = self.lines.get(server).and_then(|line| line.join_of(index)) {
+            self.shared.pulls.lock()[index].1.joined(server, join);
+        }
     }
 
-    async fn assigned(&mut self, server: Server, assignment: Assignment) {
-        let Assignment { event, lease_ms, until, more } = assignment;
+    fn start_run(&mut self, server: Server, index: usize, assignment: Assignment) {
+        let Assignment { event, lease_ms, until, .. } = assignment;
         let id = event.id;
-        let index = self.service(&event);
-        let arrival = match index {
-            Some(index) if self.shutting.is_none() => {
-                let (arrival, changes) = self.shared.books.lock()[index].1.assigned(&server, more);
-                self.send_windows(index, changes).await;
-                arrival
-            }
-            _ => Arrival::Overflow,
-        };
-        let handler: Option<HandlerFn> = index.and_then(|index| self.services[index].handlers.get(&event.event_type).cloned());
-        let (Arrival::Run, Some(index), Some(handler)) = (arrival, index, handler) else {
-            if arrival == Arrival::Run {
-                // No handler for the type (the join named only handled types): give it back.
-                if let Some(index) = index {
-                    self.shared.books.lock()[index].1.ended(&server);
-                }
-            }
-            self.shared.counters.overflow.fetch_add(1, Ordering::Relaxed);
-            if let Some(line) = self.lines.get(&server) {
-                line.tell(Call::Release { id, worker: self.worker, delay_ms: 0, failed: false }).await;
-            }
-            return;
-        };
+        let handler: HandlerFn = self.services[index].handlers[&event.event_type].clone();
         let service = &self.services[index];
         let lease = Duration::from_millis(lease_ms);
         let now = Instant::now();
@@ -494,7 +556,7 @@ impl Actor {
         let context = Context::new(event, key.clone(), self.messages.clone(), self.producer.clone());
         let abort = run::spawn(handler, context, service.run_limit, service.retry_delay, key.clone(), self.messages.clone());
         self.shared.counters.runs.fetch_add(1, Ordering::Relaxed);
-        self.runs.insert(key, Running { service: index, id, lease, extend_at: extend::due(now, left, lease), lease_end: now + left, abort: AbortGuard(abort) });
+        self.runs.insert(key, Running { service: index, id, lease, extend_at: extend::due(now, left, lease), abort: AbortGuard(abort) });
     }
 
     async fn message(&mut self, message: Message) {
@@ -511,10 +573,7 @@ impl Actor {
             }
             Message::Done { key, end } => {
                 let Some(run) = self.runs.remove(&key) else { return };
-                // Windows first: a lowered window reaches the server before the
-                // completion frees the slot, so nothing crosses.
-                let changes = self.shared.books.lock()[run.service].1.ended(&key.server);
-                self.send_windows(run.service, changes).await;
+                self.shared.pulls.lock()[run.service].1.finish(&key.server, key.id);
                 let Some(line) = self.lines.get_mut(&key.server) else { return };
                 match end {
                     End::Complete(follow_ups) => {
@@ -532,13 +591,10 @@ impl Actor {
         }
     }
 
-    /// Extends every run whose extension is due, on a live connection. A run
-    /// whose lease the worker knows ran out (no extension could be sent in
-    /// time) had its window closed by the server: the window is said again.
+    /// Extends due leases on live connections. Disconnected runs resume on rejoin.
     async fn extend_due(&mut self) {
         let now = Instant::now();
         let mut calls: Vec<(Server, Call)> = Vec::new();
-        let mut reopen: Vec<(usize, Server)> = Vec::new();
         for (key, run) in self.runs.iter_mut() {
             if run.extend_at > now {
                 continue;
@@ -549,54 +605,28 @@ impl Actor {
                 run.extend_at = now + run.lease;
                 continue;
             }
-            if run.lease_end <= now {
-                reopen.push((run.service, key.server.clone()));
-            }
             calls.push((key.server.clone(), Call::Extend { id: run.id, worker: self.worker }));
             run.extend_at = extend::due(now, run.lease, run.lease);
-            run.lease_end = now + run.lease;
         }
         for (server, call) in calls {
             if let Some(line) = self.lines.get(&server) {
                 line.tell(call).await;
             }
         }
-        for (index, server) in reopen {
-            let window = self.shared.books.lock()[index].1.seat(&server).map(|seat| seat.window);
-            if let Some(window) = window {
-                self.send_windows(index, vec![(server, window)]).await;
-            }
-        }
     }
 
-    async fn send_windows(&self, index: usize, changes: Vec<Change<Server>>) {
-        let service = &self.services[index];
-        for (server, count) in changes {
-            let Some(line) = self.lines.get(&server) else { continue };
-            if line.live.is_none() {
-                continue;
-            }
-            self.shared.counters.windows.fetch_add(1, Ordering::Relaxed);
-            let Some(join) = line.join_of(index) else { continue };
-            line.tell(Call::Window { join, count, bytes: service.window_bytes }).await;
-        }
-    }
-
-    /// 2.9 "종료" 1: every window to 0, then wait for the runs.
-    async fn begin_shutdown(&mut self) {
-        if self.shutting.is_some() {
-            return;
-        }
-        self.shutting = Some(Instant::now() + self.config.shutdown_grace);
-        for index in 0..self.services.len() {
-            let changes = self.shared.books.lock()[index].1.close();
-            self.send_windows(index, changes).await;
+    fn begin_shutdown(&mut self) {
+        if self.shutting.is_none() {
+            self.shutting = Some(Instant::now() + self.config.shutdown_grace);
         }
     }
 
     /// 2.9 "종료" 4: past the grace, cut the handlers off and give their
     /// events back as not their fault.
     async fn cut_off(&mut self) {
+        for line in self.lines.values_mut() {
+            line.cancel_claims(self.worker).await;
+        }
         let runs: Vec<(RunKey, Running)> = self.runs.drain().collect();
         for (key, run) in runs {
             drop(run.abort);

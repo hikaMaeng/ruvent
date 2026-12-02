@@ -3,8 +3,8 @@
 use crate::error::ProtocolError;
 use crate::io::HEADER;
 use bytes::{BufMut, BytesMut};
-use ruvent::envelope::codec::{self, Malformed, Reader};
-use ruvent::{Channel, WorkKey, WorkerId};
+use ruvent_contract::envelope::codec::{self, Malformed, Reader};
+use ruvent_contract::{Channel, WorkKey, WorkerId};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 

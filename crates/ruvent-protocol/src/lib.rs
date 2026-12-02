@@ -38,8 +38,8 @@
 //! are unsigned LEB128 varints; ids, channels and nonces are 16 octets;
 //! types are u16; booleans are one byte, 0 or 1; text (the `Hello` token, the
 //! `Welcome` credential, a fault detail) is `[varint length][UTF-8]`. There
-//! are no dictionary names. An event's head is `ruvent::envelope::codec`'s
-//! layout without the payload block ([`ruvent::envelope::codec::encode_head`]).
+//! are no dictionary names. An event's head is `ruvent_contract::envelope::codec`'s
+//! layout without the payload block ([`ruvent_contract::envelope::codec::encode_head`]).
 //!
 //! ## Tags
 //!
@@ -62,6 +62,8 @@
 //! | `0x1a` | `Unsubscribe` | → server | req, channel 16 | — |
 //! | `0x1b` | `Stats` | → server | req | — |
 //! | `0x1c` | `Drain` | → server | req | — |
+//! | `0x1d` | `Candidates` | → server | req, join, after key?, limit | — |
+//! | `0x1e` | `ClaimCandidate` | → server | req, join, id 16, key generation, key arrival | — |
 //! | `0x20` | `Committed` | ← server | seq | — |
 //! | `0x23` | `Joined` | ← server | req | — |
 //! | `0x24` | `Refused` | ← server | req, refusal code u8 | — |
@@ -74,20 +76,21 @@
 //! | `0x2b` | `Delivery` | ← server | event head (delivery layout) | payload |
 //! | `0x2c` | `StatsReply` | ← server | req, totals, counters, top types, idle lanes | — |
 //! | `0x2d` | `Draining` | ← server | req | — |
+//! | `0x2e` | `CandidatesReply` | ← server | req, more, count, then (notice head, payload byte count) per candidate | — |
 //!
 //! * key? = presence u8, then generation, arrival. worker = the worker's
 //!   uuid, 16 octets, never nil in a request.
 //! * assignment = lease ms, remaining lease ms, more u8, event head
 //!   (assigned layout: work key, failure count and the worker uuid it is
 //!   claimed under included). The server writes the lease left at the moment it starts
-//!   writing the record; a decoded `ruvent::Assignment` carries it in `until`
+//!   writing the record; a decoded `ruvent_contract::Assignment` carries it in `until`
 //!   (the client has no server clock), so `until` on the client side is "ms
 //!   left when sent".
 //! * Tags `0x08`, `0x09` (the dictionary) and `0x21`, `0x22` (pause) are
 //!   unused since version 5.
 //! * Hello presence bits: 1 producer id present, 2 linger present, 4 no `Committed` (acks off).
-//! * The reason, fault and refusal codes are `ruvent::ByeReason`,
-//!   `ruvent::FaultKind` and `ruvent::Refusal` (`code()`/`from_code()`).
+//! * The reason, fault and refusal codes are `ruvent_contract::ByeReason`,
+//!   `ruvent_contract::FaultKind` and `ruvent_contract::Refusal` (`code()`/`from_code()`).
 //! * Records without a body must say `body_len` 0. A body is at most the
 //!   agreed bound (B13, 16 MiB by default).
 //! * The first record of a connection is `Hello`; nothing may come before it.
@@ -104,9 +107,12 @@
 //! | `1 << 4` | `Stats` and `Drain` (2.8) |
 //! | `1 << 5` | reserved (was prefix subscriptions; channels have no prefixes) |
 //! | `1 << 6` | reserved (was `group`) |
+//! | `1 << 7` | work pull: bounded candidate queries, replies and join-scoped claims |
 //!
-//! The server announces what it implements in `Welcome`; a client uses
-//! nothing the server did not announce.
+//! The server announces its capabilities in `Welcome`. It includes `WORK_PULL`
+//! only when the client's `Hello` offered it. A candidate reply carries at most
+//! 256 heads in ascending work-key order. A worker can claim a listed registration
+//! with its join, event id and work key.
 //!
 //! ## Version 1
 //!
@@ -147,8 +153,9 @@ pub mod features {
     pub const WINDOW: u64 = 1 << 2;
     pub const TIMING: u64 = 1 << 3;
     pub const OPERATE: u64 = 1 << 4;
+    pub const WORK_PULL: u64 = 1 << 7;
     /// Everything this build implements.
-    pub const ALL: u64 = SEQUENCE | WINDOW | TIMING | OPERATE;
+    pub const ALL: u64 = SEQUENCE | WINDOW | TIMING | OPERATE | WORK_PULL;
 }
 
 #[cfg(test)]

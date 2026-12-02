@@ -27,6 +27,8 @@ const GATES: &[Gate] = &[
     gate("format", &["fmt", "--all", "--", "--check"]),
     gate("lint", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
     Gate { name: "api docs", args: &["doc", "--workspace", "--no-deps"], env: &[("RUSTDOCFLAGS", "-D warnings")] },
+    gate("tcp libraries", &["check", "-p", "ruvent-client", "-p", "ruvent-proxy", "-p", "ruvent-graph", "--no-default-features", "--lib"]),
+    gate("contract", &["test", "-p", "ruvent-contract"]),
     gate("static", &["test", "-p", "ruvent", "--test", "static"]),
     gate("state machine", &["test", "-p", "ruvent", "--lib"]),
     gate("runtime", &["test", "-p", "ruvent", "--test", "runtime"]),
@@ -35,38 +37,45 @@ const GATES: &[Gate] = &[
     gate("server", &["test", "-p", "ruvent-server"]),
     gate("client and workers", &["test", "-p", "ruvent-client"]),
     gate("proxy", &["test", "-p", "ruvent-proxy"]),
+    gate("graph", &["test", "-p", "ruvent-graph"]),
 ];
 
-const DEEP: &[Gate] = &[Gate { name: "properties at 100,000 cases", args: &["test", "--release", "-p", "ruvent", "-p", "ruvent-protocol", "--lib"], env: &[("PROPTEST_CASES", "100000")] }];
+const DEEP: &[Gate] =
+    &[Gate { name: "properties at 100,000 cases", args: &["test", "--release", "-p", "ruvent", "-p", "ruvent-contract", "-p", "ruvent-protocol", "--lib"], env: &[("PROPTEST_CASES", "100000")] }];
 
 /// The files whose logic the mutation run judges the tests against.
-const MUTANTS: &[Gate] = &[Gate {
-    name: "mutants",
-    args: &[
-        "mutants",
-        "--package",
-        "ruvent",
-        "--file",
-        "crates/ruvent/src/engine/state/mod.rs",
-        "--file",
-        "crates/ruvent/src/engine/mod.rs",
-        "--file",
-        "crates/ruvent/src/envelope/codec.rs",
-        "--file",
-        "crates/ruvent/src/journal/codec.rs",
-        "--timeout",
-        "300",
-        "--jobs",
-        "8",
-        "--",
-        "--lib",
-        "--test",
-        "runtime",
-        "--test",
-        "acceptance",
-    ],
-    env: &[("PROPTEST_CASES", "256")],
-}];
+const MUTANTS: &[Gate] = &[
+    Gate {
+        name: "contract codec mutants",
+        args: &["mutants", "--package", "ruvent-contract", "--file", "crates/ruvent-contract/src/envelope/codec.rs", "--timeout", "300", "--jobs", "8", "--", "--lib"],
+        env: &[("PROPTEST_CASES", "256")],
+    },
+    Gate {
+        name: "mutants",
+        args: &[
+            "mutants",
+            "--package",
+            "ruvent",
+            "--file",
+            "crates/ruvent/src/engine/state/mod.rs",
+            "--file",
+            "crates/ruvent/src/engine/mod.rs",
+            "--file",
+            "crates/ruvent/src/journal/codec.rs",
+            "--timeout",
+            "300",
+            "--jobs",
+            "8",
+            "--",
+            "--lib",
+            "--test",
+            "runtime",
+            "--test",
+            "acceptance",
+        ],
+        env: &[("PROPTEST_CASES", "256")],
+    },
+];
 
 fn run(gates: &[Gate]) -> bool {
     for gate in gates {

@@ -284,9 +284,9 @@ impl State {
         if wanted == 0 || self.memory_used() >= self.high_watermark() {
             return;
         }
-        let Some(found) = self.lanes.get(lane) else { return };
+        let Some(queue) = self.routing.queue(lane) else { return };
         let mut picked = Vec::new();
-        for &index in found.queue.values().take(wanted) {
+        for &index in queue.values().take(wanted) {
             if self.warming.contains(&index) {
                 continue;
             }

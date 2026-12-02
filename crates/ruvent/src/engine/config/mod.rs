@@ -88,7 +88,7 @@ pub struct EngineConfig {
     /// full when the engine hands it something is disconnected; the
     /// connection owner bounds it in bytes before that (S7).
     pub outbound: usize,
-    /// Most backlog entries in one subscription answer.
+    /// Most entries in a subscription backlog or a worker candidate page.
     pub backlog_page: usize,
     pub durability: Durability,
     pub grants: Option<Grants>,

@@ -37,19 +37,14 @@ impl State {
             None => std::ops::Bound::Unbounded,
         };
         let mut found: Vec<(WorkKey, Index)> = Vec::new();
-        for queue in self.lanes.iter().filter(|(key, _)| key.0 == *channel).map(|(_, lane)| &lane.queue) {
-            let visible = queue.range((start, std::ops::Bound::Unbounded)).take(page + 1).take_while(|(_, index)| self.visible(**index));
+        for queue in self.routing.queues().filter(|(key, _)| key.0 == *channel).map(|(_, queue)| queue) {
+            let visible = queue.range((start, std::ops::Bound::Unbounded)).take(page + 1).take_while(|(_, index)| self.slots.get(**index).is_some_and(|slot| self.visible(slot)));
             found.extend(visible.map(|(key, index)| (*key, *index)));
         }
         found.sort_unstable();
         let more = found.len() > page;
         found.truncate(page);
         (found.into_iter().filter_map(|(_, index)| self.slots.get(index).map(|slot| slot.envelope().notice())).collect(), more)
-    }
-
-    /// Whether other connections may see the event now (Strict, 2.7).
-    fn visible(&self, index: Index) -> bool {
-        self.slots.get(index).is_some_and(|slot| !(self.strict && slot.fixed.durable && slot.fixed.visible_from > self.durable))
     }
 
     /// Whether the credential holds the operator grant.
@@ -76,11 +71,11 @@ impl State {
             entry.0 += waiting;
             entry.1 = entry.1.max(oldest);
         };
-        for (key, lane) in &self.lanes {
-            let oldest = lane.queue.values().next().map_or(0, age);
-            add(key, lane.queue.len() as u64, oldest);
-            if !lane.queue.is_empty() && self.candidates(key).is_empty() {
-                idle_lanes.push(IdleLane { channel: key.0, event_type: key.1, waiting: lane.queue.len() as u64 });
+        for (key, queue) in self.routing.queues() {
+            let oldest = queue.values().next().map_or(0, age);
+            add(key, queue.len() as u64, oldest);
+            if !queue.is_empty() && self.routing.candidates(key).is_empty() {
+                idle_lanes.push(IdleLane { channel: key.0, event_type: key.1, waiting: queue.len() as u64 });
             }
         }
         let mut stats = Stats {

@@ -1,6 +1,7 @@
 //! The ledger's rules, decided against the state machine alone: no task, no
 //! socket, no clock. A harness feeds it the time and the commit numbers.
 
+mod candidates;
 mod consume;
 mod invariants;
 mod observe;
@@ -10,7 +11,7 @@ mod resources;
 mod storage;
 mod timing;
 
-use super::slots::{Place, Slot};
+use super::slots::{JoinId, Place, Slot};
 use super::*;
 use crate::engine::config::{Durability, Grant, MemoryConfig};
 use crate::engine::ops::{Assignment, ByeReason, FaultKind, Hello, Outbound, Refusal, Role};
@@ -285,7 +286,7 @@ impl H {
 
     pub fn complete(&mut self, session: SessionId, assignment: &Assignment, follow_ups: Vec<Envelope>) -> Effects {
         let seq = self.next_seq(session);
-        self.call(session, Call::Complete { seq, id: assignment.event.id, worker: wid(session), follow_ups, spooled: Vec::new() })
+        self.call(session, Call::Complete { seq, id: assignment.event.id, worker: wid(session), follow_ups })
     }
 
     /// The slot holding `id`.
@@ -294,6 +295,6 @@ impl H {
     }
 
     pub fn waiting(&self, channel: &str) -> usize {
-        self.s.lanes.iter().filter(|(key, _)| key.0 == ch(channel)).map(|(_, lane)| lane.queue.len()).sum()
+        self.s.routing.queues().filter(|(key, _)| key.0 == ch(channel)).map(|(_, queue)| queue.len()).sum()
     }
 }

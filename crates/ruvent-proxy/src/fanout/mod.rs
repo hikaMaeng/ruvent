@@ -36,9 +36,9 @@ pub use channels::MemberId;
 
 use crate::health::Health;
 use crate::upstream::Upstream;
-use ruvent::{Channel, Envelope, Refusal};
 use ruvent_client::line::backoff::Reconnect;
 use ruvent_client::observer::{Observer, ObserverConfig};
+use ruvent_contract::{Channel, Envelope, Refusal};
 use std::fmt;
 use std::sync::Arc;
 use task::{Command, Hub};

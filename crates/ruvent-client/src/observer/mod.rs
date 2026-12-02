@@ -30,7 +30,7 @@ use crate::line::{Event, Line, Spec};
 use crate::link::Connector;
 use crate::servers::{Server, ServerList};
 use parking_lot::Mutex;
-use ruvent::{ByeReason, Call, Channel, Envelope, Hello, Link, Outbound, Refusal, Stats};
+use ruvent_contract::{ByeReason, Call, Channel, Envelope, Hello, Link, Outbound, Refusal, Stats};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};

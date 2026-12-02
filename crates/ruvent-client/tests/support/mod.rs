@@ -4,8 +4,12 @@
 #![allow(dead_code)]
 
 use ruvent::{Channel, Engine, EngineConfig, Envelope, EventId, Hello, Methods, SegmentLog, Stats};
-use ruvent_client::link::{Local, Tcp};
-use ruvent_client::servers::{Server, Servers};
+#[cfg(feature = "local")]
+use ruvent_client::link::Local;
+use ruvent_client::link::Tcp;
+use ruvent_client::servers::Server;
+#[cfg(feature = "local")]
+use ruvent_client::servers::Servers;
 use ruvent_server::{serve, Credentials, ServerOptions};
 use std::future::Future;
 use std::io;
@@ -72,6 +76,7 @@ pub async fn durable(path: &PathBuf, config: EngineConfig) -> Engine {
 }
 
 /// Engines in this process under names `s0`, `s1`, …, and the list naming them.
+#[cfg(feature = "local")]
 pub async fn locals(count: usize, config: EngineConfig) -> (Arc<Local>, Servers, Vec<Engine>) {
     let local = Arc::new(Local::new());
     let mut engines = Vec::new();

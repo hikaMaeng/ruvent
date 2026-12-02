@@ -6,8 +6,8 @@ use crate::error::ProtocolError;
 use crate::io::RawRecord;
 use crate::VERSION;
 use bytes::Bytes;
-use ruvent::envelope::codec::{self, Layout, Malformed, Reader};
-use ruvent::{Assignment, ByeReason, Channel, Envelope, EventId, FaultKind, Name, Refusal, Role, WorkerId};
+use ruvent_contract::envelope::codec::{self, Layout, Malformed, Reader};
+use ruvent_contract::{Assignment, ByeReason, Candidate, Channel, Envelope, EventId, FaultKind, Name, Refusal, Role, WorkerId, MAX_CANDIDATES};
 
 /// Most follow-ups one `Complete`, or notices one `Subscribed`, may announce.
 /// The engine bounds both far lower (S10, `backlog_page`); this only keeps a
@@ -16,7 +16,7 @@ const GATHERED: u64 = 1 << 16;
 
 /// A message whose records are still arriving.
 enum Gather {
-    Complete { seq: u64, id: EventId, worker: WorkerId, left: u64, follow_ups: Vec<Envelope>, spooled: Vec<(u32, Spooled)> },
+    Complete { seq: u64, id: EventId, worker: WorkerId, left: u64, follow_ups: Vec<Envelope> },
     Subscribed { req: u32, channel: Channel, more: bool, left: u64, backlog: Vec<Envelope> },
 }
 
@@ -38,6 +38,7 @@ enum Gather {
 /// | cleared by | the last record of the message |
 pub struct Decoder {
     side: Side,
+    features: u64,
     started: bool,
     gather: Option<Gather>,
 }
@@ -69,7 +70,18 @@ fn count(reader: &mut Reader<'_>, bound: u64) -> Result<u64, ProtocolError> {
 
 impl Decoder {
     pub fn new(side: Side) -> Self {
-        Decoder { side, started: false, gather: None }
+        Decoder { side, features: crate::features::ALL, started: false, gather: None }
+    }
+
+    /// Restricts the decoder to the features offered locally.
+    pub fn with_features(mut self, features: u64) -> Self {
+        self.features &= features;
+        self
+    }
+
+    /// The local feature bits, intersected with the peer's after the handshake.
+    pub fn features(&self) -> u64 {
+        self.features
     }
 
     /// Whether a message is half gathered: a record boundary that is not a
@@ -103,6 +115,9 @@ impl Decoder {
         } else if matches!(tag, HELLO | WELCOME) {
             return Err(ProtocolError::WrongDirection(tag));
         }
+        if matches!(tag, CANDIDATES | CLAIM_CANDIDATE | CANDIDATES_REPLY) {
+            require_work_pull(self.features)?;
+        }
         let fits = match &self.gather {
             Some(Gather::Complete { .. }) => tag == FOLLOW_UP,
             Some(Gather::Subscribed { .. }) => tag == NOTICE,
@@ -125,7 +140,33 @@ impl Decoder {
             return Err(ProtocolError::WrongDirection(record.tag));
         }
         let mut reader = Reader::new(&record.head);
-        self.event(&mut reader, Layout::Request)
+        let event = self.event(&mut reader, Layout::Request)?;
+        reader.finish()?;
+        Ok(event)
+    }
+
+    /// Finishes a follow-up whose body the caller received separately. The
+    /// returned index pairs that body with its envelope in the final completion.
+    /// The caller retains the bodies until all records of that completion arrive.
+    pub fn decode_streamed_follow_up(&mut self, record: &RawRecord, received_len: u32) -> Result<(u32, Option<Message>), ProtocolError> {
+        self.admit(record)?;
+        let event = self.follow_up(record)?;
+        if received_len != record.body_len {
+            return Err(ProtocolError::Malformed(Malformed::Short));
+        }
+        self.push_follow_up(event)
+    }
+
+    fn push_follow_up(&mut self, event: Envelope) -> Result<(u32, Option<Message>), ProtocolError> {
+        let Some(Gather::Complete { follow_ups, left, .. }) = &mut self.gather else { return Err(ProtocolError::WrongDirection(FOLLOW_UP)) };
+        let position = follow_ups.len() as u32;
+        follow_ups.push(event);
+        *left -= 1;
+        if *left > 0 {
+            return Ok((position, None));
+        }
+        let Some(Gather::Complete { seq, id, worker, follow_ups, .. }) = self.gather.take() else { return Err(ProtocolError::WrongDirection(FOLLOW_UP)) };
+        Ok((position, Some(Message::Call(Call::Complete { seq, id, worker, follow_ups }))))
     }
 
     /// Decodes one admitted record whose body is `body`. `None`: a record of
@@ -176,6 +217,7 @@ impl Decoder {
                 let nonce = reader.bytes16()?;
                 let linger_ms = if presence & 2 != 0 { Some(reader.varint()?) } else { None };
                 let acks = presence & 4 == 0;
+                self.features &= features;
                 self.started = true;
                 Message::Hello { version, features, token, hello: Hello { role, credential: Name::new(""), producer, nonce, linger_ms, acks } }
             }
@@ -190,6 +232,7 @@ impl Decoder {
                 let credential = Name::from(text(reader)?);
                 let resume = reader.varint()?;
                 let superseded = boolean(reader)?;
+                self.features &= features;
                 self.started = true;
                 Message::Welcome { version, features, welcome: Welcome { server_id, generation, credential, resume, superseded } }
             }
@@ -229,40 +272,27 @@ impl Decoder {
                 let join = varint32(reader)?;
                 Message::Call(Call::Window { join, count: varint32(reader)?, bytes: reader.varint()? })
             }
+            CANDIDATES => Message::Call(Call::Candidates { req: req(reader)?, join: varint32(reader)?, after: key(reader)?, limit: varint32(reader)? }),
+            CLAIM_CANDIDATE => Message::Call(Call::ClaimCandidate {
+                req: req(reader)?,
+                join: varint32(reader)?,
+                id: reader.id()?,
+                key: ruvent_contract::WorkKey { generation: varint32(reader)?, arrival: reader.varint()? },
+            }),
             COMPLETE => {
                 let seq = reader.varint()?;
                 let id = reader.id()?;
                 let worker = worker(reader)?;
                 let left = count(reader, GATHERED)?;
                 if left > 0 {
-                    self.gather = Some(Gather::Complete { seq, id, worker, left, follow_ups: Vec::new(), spooled: Vec::new() });
+                    self.gather = Some(Gather::Complete { seq, id, worker, left, follow_ups: Vec::new() });
                     return Ok(None);
                 }
-                Message::Call(Call::Complete { seq, id, worker, follow_ups: Vec::new(), spooled: Vec::new() })
+                Message::Call(Call::Complete { seq, id, worker, follow_ups: Vec::new() })
             }
             FOLLOW_UP => {
-                let event = self.event(reader, Layout::Request)?;
-                let Some(Gather::Complete { follow_ups, spooled, left, .. }) = &mut self.gather else { return Err(ProtocolError::WrongDirection(tag)) };
-                let position = follow_ups.len() as u32;
-                let mut event = event;
-                match body {
-                    Body::Spooled(body) => {
-                        if u64::from(body.at.len) != u64::from(record.body_len) {
-                            return Err(ProtocolError::Malformed(Malformed::Short));
-                        }
-                        spooled.push((position, body));
-                    }
-                    other => event.payload = bytes(record, other)?,
-                }
-                follow_ups.push(event);
-                *left -= 1;
-                if *left > 0 {
-                    return Ok(None);
-                }
-                match self.gather.take() {
-                    Some(Gather::Complete { seq, id, worker, follow_ups, spooled, .. }) => Message::Call(Call::Complete { seq, id, worker, follow_ups, spooled }),
-                    _ => return Err(ProtocolError::WrongDirection(tag)),
-                }
+                let event = self.carried(reader, Layout::Request, record, body)?;
+                return self.push_follow_up(event).map(|(_, message)| message);
             }
             EXTEND => {
                 let id = reader.id()?;
@@ -299,6 +329,17 @@ impl Decoder {
                 Message::Outbound(Outbound::Refused { req, reason: Refusal::from_code(code).ok_or(ProtocolError::UnknownCode(code))? })
             }
             PENDING => Message::Outbound(Outbound::Pending { join: varint32(reader)? }),
+            CANDIDATES_REPLY => {
+                let req = req(reader)?;
+                let more = boolean(reader)?;
+                let length = count(reader, u64::from(MAX_CANDIDATES))?;
+                let mut events = Vec::with_capacity(length as usize);
+                for _ in 0..length {
+                    events.push(Candidate { event: self.event(reader, Layout::Notice)?, payload_bytes: reader.varint()? });
+                }
+                check_candidates(&events, more)?;
+                Message::Outbound(Outbound::Candidates { req, events, more })
+            }
             ASSIGN => Message::Outbound(Outbound::Assign(self.assignment(reader, record, body)?)),
             CLAIMED => {
                 let req = req(reader)?;
@@ -350,7 +391,6 @@ fn bytes(record: &RawRecord, body: Body) -> Result<Bytes, ProtocolError> {
     let bytes = match body {
         Body::None => Bytes::new(),
         Body::Bytes(bytes) => bytes,
-        Body::Spooled(_) => return Err(ProtocolError::Malformed(Malformed::Forbidden("a spooled body on a record that takes it in memory"))),
     };
     if bytes.len() as u64 != u64::from(record.body_len) {
         return Err(ProtocolError::Malformed(Malformed::Short));

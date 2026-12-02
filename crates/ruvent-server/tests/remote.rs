@@ -170,11 +170,15 @@ impl RawWriter {
 
 impl Raw {
     async fn open(address: &str, token: &str, hello: Hello) -> (Raw, Message) {
+        Raw::open_with_features(address, token, hello, features::ALL).await
+    }
+
+    async fn open_with_features(address: &str, token: &str, hello: Hello, offered: u64) -> (Raw, Message) {
         let stream = TcpStream::connect(address).await.unwrap();
         stream.set_nodelay(true).unwrap();
         let (read, write) = stream.into_split();
         let mut raw = Raw { reader: RawReader { reader: RecordReader::new(read), decoder: Decoder::new(Side::Client) }, writer: RawWriter { write, encoder: Encoder::new() } };
-        raw.writer.send([Message::Hello { version: VERSION, features: features::ALL, token: token.into(), hello }]).await.unwrap();
+        raw.writer.send([Message::Hello { version: VERSION, features: offered, token: token.into(), hello }]).await.unwrap();
         let first = raw.reader.expect().await;
         (raw, first)
     }
@@ -201,6 +205,130 @@ fn call(call: Call) -> Message {
 
 fn register(seq: u64, event: Envelope) -> Message {
     call(Call::Register { seq: Some(seq), event })
+}
+
+#[tokio::test]
+async fn a_zero_window_join_lists_waiting_metadata_then_claims_the_selected_registration() {
+    let engine = Engine::volatile(EngineConfig::default()).await;
+    let server = server(&engine).await;
+    let (producer, _) = dial(&server, Hello::producer("x")).await;
+    let (worker, mut inbox) = dial(&server, Hello::worker("x")).await;
+    let join = worker.join(W, Some(ch("pull")), vec![1], LEASE, false).await.unwrap();
+    let (_, id) = producer.register_committed(job("pull", b"waiting body")).await.unwrap();
+    assert_eq!(next(&mut inbox).await, Incoming::Pending(join));
+
+    let page = worker.candidates(join, None, 1).await.unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert!(!page.more);
+    let candidate = &page.events[0];
+    assert_eq!((candidate.event.id, candidate.payload_bytes), (id, 12));
+    assert!(candidate.event.payload.is_empty() && candidate.event.worker.is_none());
+    let key = page.last().unwrap();
+    let before = stats(&server).await;
+    assert_eq!((before.waiting, before.claimed), (1, 0));
+    assert!(worker.candidates(join, Some(key), 1).await.unwrap().events.is_empty());
+
+    let assigned = worker.claim_candidate(join, id, key).await.unwrap();
+    assert_eq!((assigned.event.id, assigned.event.worker, assigned.event.payload.as_ref()), (id, Some(W), &b"waiting body"[..]));
+    let after = stats(&server).await;
+    assert_eq!((after.waiting, after.claimed), (0, 1));
+
+    let done = worker.complete(id, W, Vec::new()).await.unwrap();
+    worker.committed(done).await.unwrap();
+    producer.register_committed(job("pull", b"replacement").with_id(id)).await.unwrap();
+    let newer = worker.candidates(join, None, 1).await.unwrap().last().unwrap();
+    assert_ne!(newer, key);
+    assert!(worker.claim_candidate(join, id, key).await.is_err());
+    assert_eq!(worker.claim_candidate(join, id, newer).await.unwrap().event.payload.as_ref(), b"replacement");
+}
+
+#[tokio::test]
+async fn a_listener_with_a_smaller_body_limit_skips_oversized_recovered_work() {
+    let path = scratch("smaller-body-limit");
+    let big = job("limited", b"payload from an earlier, larger listener");
+    let small = job("limited", b"fits");
+    let old_key = {
+        let engine = durable(&path, EngineConfig::default()).await;
+        let (producer, _) = ruvent::connect(&engine, Hello::producer("svc"), 16).await.unwrap();
+        producer.register_committed(big.clone()).await.unwrap();
+        producer.register_committed(small.clone()).await.unwrap();
+        let (worker, _) = ruvent::connect(&engine, Hello::worker("svc"), 16).await.unwrap();
+        let join = worker.join(W, Some(ch("limited")), vec![1], LEASE, false).await.unwrap();
+        let key = worker.candidates(join, None, 1).await.unwrap().last().unwrap();
+        drop((producer, worker));
+        engine.shutdown().await.unwrap();
+        key
+    };
+    let engine = durable(&path, EngineConfig::default()).await;
+    let server = Server::start(&engine, ServerOptions { max_body: small.payload.len(), ..ServerOptions::default() }).await;
+    let (worker, _) = dial(&server, Hello::worker("x")).await;
+    let join = worker.join(W, Some(ch("limited")), vec![1], LEASE, false).await.unwrap();
+    let stale = tokio::time::timeout(Duration::from_secs(2), worker.claim_candidate(join, big.id, old_key)).await.expect("a remembered oversized candidate gets a reply");
+    assert_eq!(stale.unwrap_err(), Refusal::Missing);
+    assert_eq!(worker.claim(big.id, W, LEASE).await.unwrap_err(), Refusal::Missing);
+    let after_refusals = stats(&server).await;
+    assert_eq!((after_refusals.waiting, after_refusals.claimed), (2, 0));
+    let page = worker.candidates(join, None, 1).await.unwrap();
+    let [only] = page.events.as_slice() else { panic!("expected the fitting event") };
+    assert_eq!(only.event.id, small.id);
+    assert!(!page.more);
+    let received = worker.claim_candidate(join, small.id, page.last().unwrap()).await.unwrap();
+    assert_eq!(received.event.payload, small.payload);
+    worker.committed(worker.complete(small.id, W, Vec::new()).await.unwrap()).await.unwrap();
+    let remaining = worker.candidates(join, None, 1).await.unwrap();
+    assert!(remaining.events.is_empty() && !remaining.more);
+
+    let (legacy, mut legacy_inbox) = dial(&server, Hello::worker("x")).await;
+    let (_, legacy_id) = {
+        let (producer, _) = dial(&server, Hello::producer("x")).await;
+        producer.register_committed(job("legacy", b"next")).await.unwrap()
+    };
+    let legacy_join = legacy.join(W2, Some(ch("legacy")), vec![1], LEASE, false).await.unwrap();
+    legacy.window(legacy_join, 1, 0).await.unwrap();
+    assert_eq!(assignment(&mut legacy_inbox).await.event.id, legacy_id);
+    let (local, _) = ruvent::connect(&engine, Hello::worker("svc"), 16).await.unwrap();
+    assert_eq!(local.claim(big.id, W, LEASE).await.unwrap().event.payload, big.payload);
+}
+
+#[tokio::test]
+async fn two_large_concurrent_pull_claims_progress_with_a_small_socket_queue_budget() {
+    let engine = Engine::volatile(EngineConfig::default()).await;
+    let server = Server::start(&engine, ServerOptions { unsent: 256, ..ServerOptions::default() }).await;
+    let (producer, _) = dial(&server, Hello::producer("x")).await;
+    let first_body = Bytes::from(vec![0x35; ruvent_protocol::MAX_BODY]);
+    let second_body = Bytes::from(vec![0x36; 2 << 20]);
+    for body in [&first_body, &second_body] {
+        producer.register_committed(Envelope::claimable(ch("large"), 1, body.clone())).await.unwrap();
+    }
+    let (worker, _) = dial(&server, Hello::worker("x")).await;
+    let join = worker.join(W, Some(ch("large")), vec![1], LEASE, false).await.unwrap();
+    let page = worker.candidates(join, None, 2).await.unwrap();
+    let [first, second] = page.events.as_slice() else { panic!("expected two waiting events") };
+    let claims = async { tokio::try_join!(worker.claim_candidate(join, first.event.id, first.event.key.unwrap()), worker.claim_candidate(join, second.event.id, second.event.key.unwrap())) };
+    let (a, b) = tokio::time::timeout(WAIT, claims).await.expect("both claims finish").unwrap();
+    assert_eq!(a.event.payload, first_body);
+    assert_eq!(b.event.payload, second_body);
+}
+
+#[tokio::test]
+async fn work_pull_requires_both_hello_and_welcome_to_offer_it() {
+    let old = features::ALL & !features::WORK_PULL;
+    for (server_bits, peer_bits) in [(features::ALL, old), (old, features::ALL)] {
+        let engine = Engine::volatile(EngineConfig::default()).await;
+        let server = Server::start(&engine, ServerOptions { features: server_bits, ..ServerOptions::default() }).await;
+        let (producer, _) = dial(&server, Hello::producer("x")).await;
+        let (_, id) = producer.register_committed(job("pull", b"legacy window")).await.unwrap();
+        let (mut worker, welcome) = Raw::open_with_features(&server.address, TOKEN, Hello::worker("x"), peer_bits).await;
+        assert!(matches!(welcome, Message::Welcome { features, .. } if features & features::WORK_PULL == 0));
+        worker
+            .send([call(Call::Join { req: 1, worker: W, channel: Some(ch("pull")), types: Vec::new(), lease_ms: 60_000, dispatch: false }), call(Call::Window { join: 1, count: 1, bytes: 0 })])
+            .await;
+        assert_eq!(worker.expect().await, Message::Outbound(Outbound::Joined { req: 1 }));
+        assert!(matches!(worker.expect().await, Message::Outbound(Outbound::Assign(assignment)) if assignment.event.id == id));
+        worker.send([call(Call::Candidates { req: 2, join: 1, after: None, limit: 1 })]).await;
+        assert!(matches!(worker.expect().await, Message::Outbound(Outbound::Fault { kind: FaultKind::Malformed, .. })));
+        assert_eq!(worker.expect().await, Message::Outbound(Outbound::Bye(ByeReason::Protocol)));
+    }
 }
 
 async fn stats(server: &Server) -> ruvent::Stats {
@@ -472,19 +600,121 @@ async fn a_work_connection_streams_follow_up_bodies_to_disk_under_pressure() {
             producer.register_committed(Envelope::claimable(ch("filler"), 2, Bytes::from(vec![0u8; 1000]))).await.unwrap();
         }
         assert!(engine.body_to_disk(durable_body.len() as u64), "{:?}", engine.pressure());
-        let follow_ups = vec![Envelope::claimable(ch("next"), 1, durable_body.clone())];
+        let follow_ups =
+            vec![Envelope::claimable(ch("empty-first"), 1, Bytes::new()), Envelope::claimable(ch("next"), 1, durable_body.clone()), Envelope::claimable(ch("empty-last"), 1, Bytes::new())];
         let seq = worker.complete(assigned.event.id, W, follow_ups).await.unwrap();
         worker.committed(seq).await.unwrap();
-        assert_eq!(stats(&server).await.waiting, 12, "every registration was taken: nothing paused the producer");
+        assert_eq!(stats(&server).await.waiting, 14, "every registration was taken: nothing paused the producer");
         drop((producer, worker));
         server.stop().await;
     }
     let engine = durable(&path, EngineConfig::default()).await;
     let server = server(&engine).await;
     let (worker, mut work) = dial(&server, Hello::worker("x")).await;
-    let worker_join = worker.join(W, Some(ch("next")), Vec::new(), LEASE, false).await.unwrap();
-    worker.window(worker_join, 1, 0).await.unwrap();
-    assert_eq!(assignment(&mut work).await.event.payload, durable_body);
+    for (channel, payload) in [("empty-first", Bytes::new()), ("next", durable_body), ("empty-last", Bytes::new())] {
+        let worker_join = worker.join(W, Some(ch(channel)), Vec::new(), LEASE, false).await.unwrap();
+        worker.window(worker_join, 1, 0).await.unwrap();
+        let event = assignment(&mut work).await.event;
+        assert_eq!(event.channel, ch(channel));
+        assert_eq!(event.payload, payload);
+    }
+}
+
+#[tokio::test]
+async fn mixed_follow_ups_deliver_dispatch_and_recover_claimable_under_pressure() {
+    // In the first run either incoming body would cross the watermark. In the
+    // second run the parent slot alone already exceeds it before a body arrives.
+    for (slot_bytes, already_at_watermark) in [(180, false), (8_000, true)] {
+        let path = scratch("mixed-spool");
+        let next_id = EventId::new_v7();
+        let parent_id = EventId::new_v7();
+        let durable_body = Bytes::from(vec![0x31; 20_000]);
+        let delivery_body = Bytes::from(vec![0x45; 24_000]);
+        {
+            let memory = MemoryConfig { limit: Some(10_000), slot_bytes, ..MemoryConfig::default() };
+            let engine = durable(&path, EngineConfig { memory, ..EngineConfig::default() }).await;
+            let server = server(&engine).await;
+            let (producer, _) = dial(&server, Hello::producer("x")).await;
+            producer.register_committed(Envelope::claimable(ch("work"), 1, Bytes::new()).with_id(parent_id)).await.unwrap();
+            let (observer, mut seen) = dial(&server, Hello::observer("x")).await;
+            observer.subscribe(ch("feed"), None).await.unwrap();
+            let (mut worker, _) = Raw::welcomed(&server.address, raw_hello(Role::Work, [71; 16], [72; 16])).await;
+            worker.send([call(Call::Claim { req: 1, id: parent_id, worker: W, lease_ms: 60_000 })]).await;
+            assert!(matches!(worker.expect().await, Message::Outbound(Outbound::Claimed { req: 1, .. })));
+            let pressure = engine.pressure();
+            assert_eq!(pressure.memory_used >= pressure.memory_high, already_at_watermark, "{pressure:?}");
+            assert!(engine.body_to_disk(durable_body.len() as u64));
+            assert!(engine.body_to_disk(delivery_body.len() as u64));
+            let mut follow_ups = vec![Envelope::claimable(ch("next"), 2, durable_body.clone()).with_id(next_id), Envelope::dispatch(ch("feed"), 3, delivery_body.clone())];
+            // Exercise both possible final records of a mixed completion.
+            if already_at_watermark {
+                follow_ups.swap(0, 1);
+            }
+            worker.send([call(Call::Complete { seq: 1, id: parent_id, worker: W, follow_ups })]).await;
+            assert_eq!(worker.expect().await, Message::Outbound(Outbound::Committed { seq: 1 }));
+            let delivered = delivery(&mut seen).await;
+            assert_eq!((delivered.channel, delivered.event_type, delivered.payload), (ch("feed"), 3, delivery_body));
+            let stats = observer.stats().await.unwrap();
+            assert_eq!((stats.claimed, stats.waiting, stats.counters.faults), (0, 1, 0));
+            drop((producer, observer, worker));
+            server.stop().await;
+        }
+        assert_single_spooled_body(&path, &durable_body);
+        let engine = durable(&path, EngineConfig::default()).await;
+        let server = server(&engine).await;
+        let (worker, _) = dial(&server, Hello::worker("x")).await;
+        assert_eq!(worker.claim(parent_id, W, LEASE).await.unwrap_err(), Refusal::Missing);
+        let recovered = worker.claim(next_id, W, LEASE).await.unwrap().event;
+        assert_eq!((recovered.channel, recovered.event_type, recovered.payload), (ch("next"), 2, durable_body));
+    }
+}
+
+/// Journal format 7 has a 20-byte segment header, followed in the body lane
+/// by [length, CRC, payload] frames. Inspect every body segment after shutdown.
+fn assert_single_spooled_body(directory: &std::path::Path, expected: &[u8]) {
+    let files = std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path());
+    let mut segments = files.filter(|path| path.extension().is_some_and(|ext| ext == "seg")).map(|path| std::fs::read(path).unwrap()).filter(|bytes| bytes.starts_with(b"rvseg\0\x07\x03"));
+    let body = segments.next().expect("the completion wrote a body-lane segment");
+    assert!(segments.next().is_none(), "only one body segment");
+    assert_eq!(u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize, expected.len());
+    assert_eq!(&body[28..], expected, "the only body frame belongs to the claimable follow-up");
+}
+
+#[tokio::test]
+async fn an_interrupted_streamed_completion_can_be_retried_on_reconnect() {
+    let path = scratch("spool-reconnect");
+    let memory = MemoryConfig { limit: Some(10_000), ..MemoryConfig::default() };
+    let engine = durable(&path, EngineConfig { memory, ..EngineConfig::default() }).await;
+    let server = server(&engine).await;
+    let (producer, _) = dial(&server, Hello::producer("x")).await;
+    let (_, id) = producer.register_committed(job("work", b"parent")).await.unwrap();
+    let hello = raw_hello(Role::Work, [61; 16], [62; 16]);
+    let (mut first, _) = Raw::welcomed(&server.address, hello.clone()).await;
+    first.send([call(Call::Claim { req: 1, id, worker: W, lease_ms: 60_000 })]).await;
+    assert!(matches!(first.expect().await, Message::Outbound(Outbound::Claimed { req: 1, .. })));
+
+    let body = Bytes::from(vec![1; 20_000]);
+    assert!(engine.body_to_disk(body.len() as u64));
+    let follow_ups = vec![Envelope::claimable(ch("discarded"), 1, body.clone()), Envelope::claimable(ch("interrupted"), 1, body)];
+    first.writer.encoder.push(&call(Call::Complete { seq: 1, id, worker: W, follow_ups })).unwrap();
+    let records = first.writer.encoder.take().concat();
+    // The first body is complete. The connection ends inside the second.
+    first.writer.write.write_all(&records[..records.len() - 1]).await.unwrap();
+    first.writer.write.shutdown().await.unwrap();
+    assert_eq!(first.reader.recv().await.unwrap(), None);
+    let before = stats(&server).await;
+    assert_eq!((before.claimed, before.waiting), (1, 0));
+
+    let (mut retry, welcome) = Raw::welcomed(&server.address, hello).await;
+    assert_eq!(welcome.resume, 0);
+    let replacement = job("retried", b"replacement");
+    retry.send([call(Call::Complete { seq: 1, id, worker: W, follow_ups: vec![replacement.clone()] })]).await;
+    assert_eq!(retry.expect().await, Message::Outbound(Outbound::Committed { seq: 1 }));
+    let after = stats(&server).await;
+    assert_eq!((after.claimed, after.waiting), (0, 1));
+    retry.send([call(Call::Claim { req: 2, id: replacement.id, worker: W, lease_ms: 60_000 })]).await;
+    let Message::Outbound(Outbound::Claimed { assignment, .. }) = retry.expect().await else { panic!("expected the replacement follow-up") };
+    assert_eq!(assignment.event.payload, replacement.payload);
 }
 
 /// An observation connection that does not read is cut off at its byte
@@ -623,7 +853,7 @@ async fn a_claim_survives_a_graceful_restart_and_completes_under_its_worker_uuid
             call(Call::Join { req: 1, worker: W, channel: Some(ch("work")), types: Vec::new(), lease_ms: 30_000, dispatch: false }),
             call(Call::Window { join: 1, count: 1, bytes: 0 }),
             call(Call::Extend { id, worker: W }),
-            call(Call::Complete { seq: 1, id, worker: W, follow_ups: Vec::new(), spooled: Vec::new() }),
+            call(Call::Complete { seq: 1, id, worker: W, follow_ups: Vec::new() }),
         ])
         .await;
     assert_eq!(worker.expect().await, Message::Outbound(Outbound::Joined { req: 1 }));

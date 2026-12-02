@@ -22,9 +22,9 @@
 use super::channels::{Call, Channels, MemberId, Step};
 use super::SubscribeError;
 use crate::health::Health;
-use ruvent::{Channel, Envelope, Refusal};
 use ruvent_client::observer::{Observed, Observer};
 use ruvent_client::servers::Server;
+use ruvent_contract::{Channel, Envelope, Refusal};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};

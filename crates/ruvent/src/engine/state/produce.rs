@@ -142,7 +142,7 @@ impl State {
     /// Hands a dispatch event to the channel's subscribers and dispatch joins
     /// as of now, and forgets it.
     pub(super) fn deliver(&mut self, event: Envelope, gate: Option<u64>) {
-        for session in self.subscribers.of(&event.channel, true) {
+        for session in self.subscribers.of(&event.channel, self.routing.dispatch_sessions(&event.channel)) {
             self.send(session, Outbound::Delivery(event.clone()), gate);
         }
         self.observe(&event);

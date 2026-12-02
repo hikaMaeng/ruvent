@@ -39,7 +39,7 @@ use crate::link::Connector;
 use crate::servers::{Server, ServerList};
 pub use budget::RetryBudget;
 use parking_lot::Mutex;
-use ruvent::{ByeReason, Call, Channel, Envelope, EventId, Hello, Link, Outbound, ProducerId, WorkKey};
+use ruvent_contract::{ByeReason, Call, Channel, Envelope, EventId, Hello, Link, Outbound, ProducerId, WorkKey};
 pub use selector::{Candidate, Choice, LeastUnacked, Selector};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -279,7 +279,7 @@ impl Producer {
 
     /// Deletes a waiting event on `server` (an explicit cancel, 7장); the
     /// outcome is a dispatch event of type 0 on `result` whose payload names
-    /// the deleted id ([`ruvent::delete_outcome`]).
+    /// the deleted id ([`ruvent_contract::delete_outcome`]).
     pub async fn delete(&self, server: &Server, id: EventId, result: Channel, key: Option<WorkKey>) -> Result<(), ProducerError> {
         let only: BTreeSet<Server> = [server.clone()].into();
         let (_, gate) = watch::channel(only);
@@ -364,7 +364,7 @@ impl Producer {
 /// A claimable event with a nil id gets a UUIDv7 here, before it is numbered,
 /// so a resend carries the same id.
 fn prepare(mut event: Envelope) -> Envelope {
-    if event.kind == ruvent::Kind::Claimable && event.id.is_nil() {
+    if event.kind == ruvent_contract::Kind::Claimable && event.id.is_nil() {
         event.id = EventId::new_v7();
     }
     event

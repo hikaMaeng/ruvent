@@ -17,7 +17,7 @@
 
 use super::close::staged;
 use super::read::ReadEnd;
-use super::unsent::{assigned_id, Unsent};
+use super::unsent::{assigned_id, QueuedBytes, Unsent};
 use super::ServerOptions;
 use ruvent::{ByeReason, Engine, EventId, FaultKind, Outbound, Refusal, Role, Session};
 use ruvent_protocol::{Encoder, Message, Parts, ProtocolError};
@@ -42,7 +42,9 @@ struct Flight {
     /// Where each assignment's record ends in the batch, and its event id.
     ends: Vec<(u64, EventId)>,
     /// Bytes of the batch counted against the bound.
-    weight: u64,
+    weight: QueuedBytes,
+    /// An explicit claim whose answer was replaced by a refusal.
+    rejected_claim: Option<EventId>,
 }
 
 /// Why the owner stops serving the connection.
@@ -55,6 +57,8 @@ enum Ending {
     Broken(Vec<EventId>),
     /// A record was refused; the fault's detail.
     Protocol(&'static str),
+    /// The engine returned a claim this connection cannot encode.
+    UnwritableClaim(EventId),
     /// Over the byte bound.
     Slow,
     /// The server is going down.
@@ -131,7 +135,7 @@ impl Owner {
             read_end: Some(read_end),
             read_task: Some(read_task),
             options,
-            unsent: Unsent::new(role, options.unsent),
+            unsent: Unsent::new(role, options.unsent, options.features),
             held: Some(held),
         }
     }
@@ -145,7 +149,7 @@ impl Owner {
         let mut count = 0;
         while count < self.options.batch && self.encoder.len() < BATCH_BYTES {
             let Some((message, weight)) = self.unsent.pop() else { break };
-            flight.weight += weight;
+            flight.weight.add(weight);
             let message = match message {
                 // Reclaimed before its write started: cancelled (2.4).
                 Outbound::Assign(assignment) if assignment.until <= now => continue,
@@ -153,9 +157,15 @@ impl Owner {
                 other => other,
             };
             let assigned = assigned_id(&message);
-            // What the engine hands over always encodes; a message that did
-            // not is dropped rather than closing the connection.
-            if self.encoder.push(&Message::Outbound(message)).is_err() {
+            let message = Message::Outbound(message);
+            if self.encoder.push(&message).is_err() {
+                if let Message::Outbound(Outbound::Claimed { req, assignment }) = message {
+                    // A claim always has a waiting caller. Send its refusal and
+                    // close with the unwritten assignment so the engine releases it.
+                    self.encoder.push(&Message::Outbound(Outbound::Refused { req, reason: Refusal::Malformed })).expect("a refusal has no variable-sized fields");
+                    flight.rejected_claim = Some(assignment.event.id);
+                    break;
+                }
                 continue;
             }
             if let Some(id) = assigned {
@@ -200,12 +210,16 @@ impl Owner {
             }
             if writing.is_none() && !self.unsent.is_empty() {
                 if let Some((future, meta)) = self.start() {
+                    let rejected_claim = meta.rejected_claim;
                     writing = Some(future);
                     flight = Some(meta);
+                    if let Some(id) = rejected_claim {
+                        break Ending::UnwritableClaim(id);
+                    }
                 }
             }
             tokio::select! {
-                message = outbound.recv() => match message {
+                message = outbound.recv(), if self.unsent.can_receive() => match message {
                     Some(message) => if self.unsent.accept(message) { break Ending::Slow },
                     None => break Ending::Engine,
                 },
@@ -258,7 +272,7 @@ impl Owner {
                 unwritten.extend(self.unsent.drop_assignments());
                 self.close_session(unwritten).await;
             }
-            Ending::Engine | Ending::Protocol(_) | Ending::Slow | Ending::Stopping => {
+            Ending::Engine | Ending::Protocol(_) | Ending::UnwritableClaim(_) | Ending::Slow | Ending::Stopping => {
                 let unwritten = match ending {
                     Ending::Slow => {
                         let ids = self.unsent.drop_all();
@@ -269,6 +283,12 @@ impl Owner {
                         self.unsent.fault(FaultKind::Malformed, detail);
                         self.unsent.push(Outbound::Bye(ByeReason::Protocol));
                         Vec::new()
+                    }
+                    Ending::UnwritableClaim(id) => {
+                        let mut ids = self.unsent.drop_all();
+                        ids.push(id);
+                        self.unsent.push(Outbound::Bye(ByeReason::Protocol));
+                        ids
                     }
                     Ending::Stopping => {
                         let ids = self.unsent.drop_assignments();
