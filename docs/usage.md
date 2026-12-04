@@ -1,162 +1,176 @@
 # 사용법
 
-## 내장 엔진 + 내장 워커
+## 첫 요청을 끝까지 실행하기
 
-SDK는 연결 방법(`link::Connector`)만 바꿔 끼운다. 프로세스 안 엔진은 `link::Local`에 이름으로 넣는다.
+이 예제는 같은 프로세스에서 서버, 생산자, 워커, 관찰자를 실행한다. 요청 본문을 문자열로 받아 진행 조각과 최종 결과를 보낸다. TCP 포트와 데이터 디렉터리를 만들지 않는다.
 
-```rust,ignore
-use ruvent::{Engine, EngineConfig, SegmentLog};
+Rust 1.89 이상에서 `ruvent` 저장소와 나란히 `ruvent-demo` 디렉터리를 만들고 아래 두 파일을 둔다. 저장소의 `Cargo.lock`도 `ruvent-demo`에 복사하면 같은 의존성 판본에서 실행을 시작한다.
+
+```toml
+# ruvent-demo/Cargo.toml
+[package]
+name = "ruvent-demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ruvent = { path = "../ruvent/crates/ruvent" }
+ruvent-client = { path = "../ruvent/crates/ruvent-client" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```
+
+```rust
+// ruvent-demo/src/main.rs
+use ruvent::{Channel, Engine, EngineConfig, Envelope};
 use ruvent_client::link::Local;
+use ruvent_client::observer::{Observed, Observer, ObserverConfig};
+use ruvent_client::producer::{Producer, ProducerConfig};
 use ruvent_client::servers::Servers;
 use ruvent_client::worker::{Retry, Service, Worker};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-let (journal, recovered) = SegmentLog::open("data/journal")?;
-let engine = Engine::start(EngineConfig::default(), journal, recovered).await?;
-let local = Arc::new(Local::new());
-local.insert("main", engine.clone());
-let servers = Servers::new(["main"]);
-const CREATE: u16 = 10;      // 타입 번호는 프로젝트가 정한다
-const CREATED: u16 = 100;
-let worker = Worker::builder(local, &servers)
-    .service(Service::typed().slots(16).on(CREATE, |cx| async move {   // 어느 채널이든 타입 CREATE
-        if downstream_is_down() {
-            return Err(Retry::later(Duration::from_secs(5)));   // 이벤트 탓 아님: 실패 횟수 그대로
+const REQUEST: u16 = 10;
+const CHUNK: u16 = 100;
+const DONE: u16 = 101;
+
+#[tokio::main]
+async fn main() {
+    let engine = Engine::volatile(EngineConfig::default()).await;
+    let connector = Arc::new(Local::new());
+    connector.insert("main", engine.clone());
+    let servers = Servers::new(["main"]);
+
+    let worker = Worker::builder(connector.clone(), &servers)
+        .service(Service::typed().slots(1).on(REQUEST, |cx| async move {
+            cx.emit_now(Envelope::dispatch(cx.channel(), CHUNK, "received"))
+                .await
+                .map_err(|_| Retry::later(Duration::from_secs(1)))?;
+            cx.emit_dispatch(cx.channel(), DONE, cx.payload().clone());
+            Ok(())
+        }))
+        .start();
+
+    let producer = Producer::start(connector.clone(), &servers, ProducerConfig::default());
+    let (observer, mut events) = Observer::start(connector, &servers, ObserverConfig::default());
+    let channel = Channel::new();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        observer.subscribe(channel).await.unwrap();
+        // subscribe() can return before the initial connection is ready.
+        loop {
+            if matches!(events.recv().await.unwrap(),
+                Observed::Subscribed { channel: ready, .. } if ready == channel)
+            {
+                break;
+            }
         }
-        cx.emit_dispatch(cx.channel(), CREATED, cx.payload().clone());  // 같은 채널로 결과
-        Ok(())                                                  // Complete(후속 포함)
-    }))
-    .start();
-// …
-worker.shutdown().await;   // 새 착수 중단 → 종료 유예 → 남은 실행 반환
+
+        producer
+            .send_committed(Envelope::claimable(channel, REQUEST, "hello"))
+            .await
+            .unwrap();
+
+        while let Some(observed) = events.recv().await {
+            match observed {
+                Observed::Delivery { event, .. } if event.channel == channel => {
+                    println!("{} {}", event.event_type, String::from_utf8_lossy(&event.payload));
+                    if event.event_type == DONE {
+                        return;
+                    }
+                }
+                Observed::Gap { .. } => panic!("observation connection lost"),
+                _ => {}
+            }
+        }
+        panic!("observation stream closed");
+    })
+    .await
+    .expect("request timed out");
+
+    observer.unsubscribe(channel).await.unwrap();
+    worker.shutdown().await;
+    engine.shutdown().await.unwrap();
+}
 ```
 
-TCP 워커를 업데이트할 때는 연결할 이벤트 서버부터 교체한다. 새 SDK 워커는 연결 때 `WORK_PULL` 지원을 확인한다. 구판 서버에서 `Worker::refused()`가 `Version`을 돌려주면 서버를 업데이트한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
+`ruvent-demo`에서 `cargo run`을 실행하면 워커가 보낸 두 발송 이벤트를 순서대로 읽는다.
 
-## 이벤트 서버
+```text
+100 received
+101 hello
+```
+
+`Observed::Subscribed`를 기다리는 이유는 관찰자가 아직 연결되지 않은 상태에서도 `subscribe` 호출이 끝날 수 있기 때문이다. 연결이 선 뒤 같은 채널로 요청을 보내야 빠르게 끝난 작업의 결과도 받는다. 예제의 타임아웃은 요청 전체에 한 번 건다. 조각이 계속 들어와도 수신 기한은 늘어나지 않는다. 운영 코드에서는 종료 이벤트, 연결 단절, 기한 초과 각각을 앱의 응답으로 바꾼다.
+
+같은 프로세스에서 저널을 쓰려면 `Engine::volatile` 대신 `SegmentLog::open("data/journal")`의 두 반환값을 `Engine::start(config, journal, recovered).await`에 넘긴다. 복구된 장부에 새 내장 연결을 붙이는 절차는 같다.
+
+## TCP 이벤트 서버
+
+저장소 루트에서 서버를 실행한다.
 
 ```sh
-cargo run --release -p ruvent-server -- crates/ruvent-server/server.example.json
+cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.example.json
 ```
 
-설정은 JSON 하나다. `listen`과 `credentials`만 필수이고, 나머지는 계획 8장의 값이 기본값으로 들어 있다.
-고칠 값만 적는다.
+예제는 `127.0.0.1:7400`에 바인딩하고 상대 경로 `data/journal`과 `data/snapshots`를 사용한다. 예제로 접속할 때는 위 코드의 `Local` 초기화 대신 `Arc::new(Tcp::new("workers-secret-change-me"))`를 만들고 `Servers::new(["127.0.0.1:7400"])`을 넘긴다. import 경로는 `ruvent_client::link::Tcp`다. 내장 엔진을 만들고 종료하는 줄도 뺀다. 사용하지 않는 `Engine`, `EngineConfig` import를 지우고 다시 `cargo run`을 실행한다.
 
-```json
-{
-  "listen": "127.0.0.1:7400",
-  "journal": "data/journal",
-  "durability": "strict",
-  "credentials": [
-    { "name": "workers", "token": "…", "methods": ["register_claimable", "register_dispatch", "claim", "complete"] },
-    { "name": "ops", "token": "…", "methods": ["operate"] }
-  ],
-  "memory": { "limit": 8589934592 },
-  "storage": { "disk_capacity": 107374182400 },
-  "connection": { "unsent": 268435456, "close_ms": 5000, "keepalive": { "idle_ms": 15000 } }
-}
-```
+설정은 JSON 파일 하나다. `listen`과 비어 있지 않은 `credentials`가 필수다. 다음 표는 배포 전에 고르는 항목이다.
 
-| 절 | 담는 것 |
+| 항목 | 설정할 때 확인할 내용 |
 | --- | --- |
-| `journal` | 세그먼트 로그 디렉터리. 없으면 휘발 서버 |
-| `credentials` | 자격마다 토큰과 메서드(`operate`는 `Stats`·`Drain`). 그보다 좁은 범위는 없다 |
-| `engine`, `producers` | 누적 확인 N(S2), 재접속 유예(S20), 후속 상한(S10), 생산자 순번표(B4, S15) |
-| `memory`, `storage` | 관리 메모리 상한과 수위(S5, S22, 넘으면 캐시된 본문을 내린다), 세그먼트·체크포인트·디스크 예산(S3, S4, S6) |
-| `connection` | 본문 상한(B13), 작은 본문 문턱(S11), 관찰 연결 미송신 상한(S7), 닫기 기한(S20), keepalive(S13) |
+| `listen` | 수신 주소와 포트. 요청을 받는 HTTP 포트는 앱의 프록시가 따로 열어야 함 |
+| `credentials` | 프로세스별 토큰과 메서드 목록. 예제 토큰은 배포용 값으로 교체하고 설정 파일의 읽기 권한을 제한 |
+| `journal` | 세그먼트 디렉터리. 생략하면 휘발 서버. 각 서버 프로세스에 다른 디렉터리 사용 |
+| `durability` | 기본 `scheduled`. 영속 작업의 등록과 완료 결과를 저널 쓰기 뒤에 공개하려면 `strict`를 선택. [모드별 가시성](api.md#커밋과-다른-연결에-보이는-시점) |
+| `connection.max_body` | TCP 본문 크기 상한. 이미 대기 중인 작업도 새 상한을 넘으면 해당 연결의 착수 대상에서 빠짐 |
+| `snapshot` | 운영용 파일을 남길 타입과 경로. 이 파일은 작업 복구에 사용하지 않음 |
 
-모든 키와 기본값은 [crates/ruvent-server/README.md](../crates/ruvent-server/README.md)에 있다.
-Ctrl-C로 정상 종료한다: drain(생산 연결에 최종 확인과 `Bye{draining}`) → 나머지 연결에 `Bye{draining}` →
-엔진 종료와 체크포인트. 엔진이 스스로 멈추면 실패 코드로 끝난다.
+[서버 설정 전체와 기본값](../crates/ruvent-server/README.md)
 
-## 원격 연결 (SDK)
+새 TCP 워커는 연결할 때 서버의 `Welcome`에서 `WORK_PULL` 지원을 확인한다. 서버를 먼저 교체한 뒤 새 워커를 설치한다. 구판 서버에서 `Worker::refused()`가 `Version`을 돌려주면 서버를 교체한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
 
-서버 목록과 토큰 하나로 붙는다. 서버마다 역할별 연결을 열고, 끊기면 지수 백오프 + full jitter(50 ms ~ 1초,
-`draining` 뒤에도 같다)로 다시 붙는다. 모든 소켓에 keepalive를 건다.
+Ctrl-C로 서버를 내리면 새 연결의 수신을 멈추고 기존 연결을 정리한다. 장부는 종료할 때 체크포인트를 쓴다. 운영 중 대기·착수 건수는 `Stats`로 조회하고 생산 연결을 먼저 정리할 때는 `Drain`을 호출한다. 워커의 `shutdown().await`는 새 착수를 멈추고 실행 중인 작업에 종료 유예를 준 뒤 남은 작업을 반환한다. [서버 문서의 종료 절차](../crates/ruvent-server/README.md)
 
-```rust,ignore
-use ruvent::{Channel, Envelope};
-use ruvent_client::link::Tcp;
-use ruvent_client::producer::{Producer, ProducerConfig};
-use ruvent_client::observer::{Observed, Observer, ObserverConfig};
-use ruvent_client::servers::Servers;
-use std::sync::Arc;
+## 처리기 작성
 
-let tcp = Arc::new(Tcp::new("workers-secret-change-me"));
-let servers = Servers::new(["10.0.0.1:7400", "10.0.0.2:7400"]);   // `servers.set(…)`로 바꾸면 붙고 뗀다
+`Service::typed().on(TYPE, handler)`는 모든 채널에서 지정 타입을 처리한다. 특정 채널로 좁힐 때는 `Service::new(channel)`에 타입별 처리기를 붙인다. `Service::slots`는 서비스가 모든 서버에서 함께 쓰는 실행 자리 수다. SDK는 착수 응답을 기다리는 동안에도 자리를 예약한다. 여러 서버에 일이 몰리면 SDK가 남은 자리와 서버별 후보를 보고 다음 착수를 고른다.
 
-// 생산자: 선택기가 서버를 고르고, 누적 확인이 올 때까지 미확인 버퍼에 쥔다(가득이면 기다린다).
-let producer = Producer::start(tcp.clone(), &servers, ProducerConfig::default());
-const CALL: u16 = 10;    // 타입 번호는 프로젝트가 정한다
-const FRAGMENT: u16 = 100;
-producer.send(Envelope::claimable(Channel::new(), CALL, payload)).await?;
-producer.flush().await?;                      // 지금까지 보낸 것이 모두 커밋될 때까지
-
-// 요청–응답: SDK 헬퍼가 없다. 요청마다 채널(UUIDv7) 하나를 구독하고, 그 채널에 요청을 등록한다.
-// 서버가 채널로 나누므로 받는 쪽은 분배하지 않는다. 기한·재전송·끝 조건은 묻는 쪽이 정한다.
-let (observer, mut inbox) = Observer::start(tcp.clone(), &servers, ObserverConfig::default());
-let request = Channel::new();
-observer.subscribe(request).await?;
-producer.send(Envelope::claimable(request, CALL, body)).await?;
-while let Ok(Some(observed)) = tokio::time::timeout(Duration::from_secs(30), inbox.recv()).await {
-    match observed {
-        // 이 채널로 오는 것은 모두 이 요청의 것. 끝 조건(예: 결과 타입)을 보고 구독을 푼다.
-        Observed::Delivery { event, .. } if event.event_type == FRAGMENT => { /* 조각 */ }
-        _ => {}
-    }
-}
-observer.unsubscribe(request).await?;
-```
-
-요청이 많은 프록시는 관찰자 대신 `ruvent-proxy`의 팬아웃을 쓴다. 요청 하나가 구성원 하나다(아래 "프록시").
-
-워커는 `Service::typed().on(CALL, handler)`로 참여한다. 어느 채널이든 타입 CALL의 요청이 온다. 핸들러는 요청의 채널
-(`cx.channel()`)에 조각을 `cx.emit_now(Envelope::dispatch(cx.channel(), FRAGMENT, 조각)).await`(작업 연결로 바로 방출)로,
-결과를 `cx.emit_dispatch(cx.channel(), 결과_타입, 결과)`(완료와 한 스텝)로 낸다. 한 작업 연결이 순서를 지킨다.
-결과도 발송이라 그 순간 구독자가 없으면 사라진다. 결과를 지킬지는 워커와 프로젝트가 정한다(계획 2.8). 관찰자(`observer::Observer`)는 구독을 연결마다 다시 내고 발송 엔벨롭을 그대로
-넘긴다. 끊긴 동안의 발송은 `Observed::Gap`으로 알린다. 서버의 구독 확인은 `Observed::Subscribed { server, channel, ticket }`로
-스트림에 들어온다. ticket은 관찰자가 처리한 `subscribe` 호출의 순번이고, k번째 호출은 그 서버에서 ticket ≥ k인 첫 확인부터
-효력이 있다(그 뒤의 발송은 구독이 선 뒤에 보내진 것).
-
-| `Bye` 사유 | SDK |
+| 처리기에서 할 일 | 호출과 결과 |
 | --- | --- |
-| `superseded` | 그 생산자 id로 다시 붙지 않고 오류(`ProducerError::Refused`) |
-| `draining` | 생산 후보에서 빼고, 최종 확인 뒤의 미확인분은 다른 서버로. 평소 백오프로 다시 붙고 `Welcome`을 받으면 후보에 넣는다 |
-| `slow` | 다시 붙는다. 그사이 발송은 잃는다 |
-| `version`, `token`, `forbidden` | 다시 붙지 않고 오류 |
+| 처리 중에 진행 조각을 보냄 | `cx.emit_now(Envelope::dispatch(...)).await`. 현재 작업 연결에서 바로 발송 |
+| 최종 응답을 완료와 함께 보냄 | `cx.emit_dispatch(channel, kind, payload)`를 호출하고 `Ok(())` 반환 |
+| 다음 단계 작업을 내놓음 | `cx.emit_claimable(channel, kind, payload)`를 호출하고 `Ok(())` 반환 |
+| 하류 장애나 일시 중단 뒤 다시 시도 | `Err(Retry::later(delay))`로 반환. 실패 횟수 유지 |
+| 이벤트 처리 실패 뒤 다시 시도 | `Err(Retry::failed(delay))`로 반환. 실패 횟수 증가 |
+| 재시도 상한에 도달 | `cx.failures()`를 확인하고 앱의 실패 결과를 후속에 담은 뒤 `Ok(())`로 완료 |
 
-소켓 한 줄만 쓰려면 `ruvent_client::remote::connect`(전송층, 재접속 없음)를 쓴다.
+기본 서비스의 lease와 최대 실행 시간은 각각 30초다. SDK는 lease의 절반마다 연장하되 최대 실행 시간을 넘으면 작업을 반환한다. 긴 작업은 `Service::executor(channel)`의 기본 실행 한도(1시간)를 쓰거나 `run_limit`을 정한다. 작업이 반환돼도 이미 끝난 외부 쓰기는 그대로 남는다. 외부 쓰기를 하는 처리기는 처음부터 업무 키나 멱등 키를 전달한다.
 
-## 프록시
+## 프록시에서 응답 받기
 
-프록시는 프로젝트가 만든다. `ruvent-proxy`는 골조만 준다. 서버별 상향 관찰 연결과, 채널마다 상위 구독 하나를
-구성원에게 나누는 팬아웃이다. 클라이언트 쪽 프로토콜(WebSocket, HTTP, WebRTC 등), 인증, 구독 권한 검사, 등록,
-요청–응답, 기한, 역압, `/health`는 프로젝트가 만든다. 등록은 SDK의 생산자를 자기 설정으로 쓰고, 요청–응답은 요청마다
-구성원 하나가 그 요청의 채널을 구독하는 것으로 한다.
+`ruvent-proxy`의 `Fanout`은 서버별 상위 관찰 연결을 열고, 같은 채널을 보는 구성원이 그 서버의 구독 하나를 공유하도록 중계한다. 새 구성원을 붙일 때는 상위 구독 확인 시점도 구성원별로 관리한다. 등록은 별도의 SDK `Producer`를 사용한다.
 
 ```rust,ignore
 use ruvent_proxy::{Channel, Fanout, FanoutConfig, Upstream};
 
-let fanout = Fanout::start(FanoutConfig::default(), Upstream::new(tcp.clone(), servers.clone()));
-let (member, mut events) = fanout.attach().await?;          // 클라이언트 연결 하나마다
-member.subscribe(channel).await?;                          // 프로젝트의 권한 검사 뒤. 채널은 UUIDv7
-while let Some(event) = events.recv().await { /* Arc<Envelope>를 클라이언트 프로토콜로 */ }
+let fanout = Fanout::start(FanoutConfig::default(), Upstream::new(connector, servers));
+let request = Channel::new();
+let (member, mut events) = fanout.attach().await?;
+member.subscribe(request).await?;
+// With one upstream server, submit now and read the response from events.
+// Keep member alive until the request ends.
 ```
 
-자세한 계약은 [crates/ruvent-proxy/README.md](../crates/ruvent-proxy/README.md).
+`Member::subscribe`는 상위 서버 한 곳 이상에서 구독 확인을 받은 뒤 반환한다. 서버별 확인과 재접속은 팬아웃이 관리하며 새 구성원은 자기 확인 이후의 발송부터 받는다. 서버가 여러 대면 생산자의 서버 선택과 구독 확인 순서는 서로 독립적이다. 구독을 확인한 서버에만 바로 등록해야 하는 요청에는 [API의 구독 확인 절차](api.md#구독이-효력을-갖는-시점)를 사용한다.
 
-## 워커가 정하는 것
+HTTP·WebSocket 인증과 접근 권한, 요청 기한, 응답의 끝을 나타내는 타입, 느린 클라이언트를 끊는 기준은 프록시에 둔다. 기한이 지나면 구독을 해제하고 클라이언트 응답을 마친다. 대기 작업도 취소하려면 생산 연결로 `Delete`를 별도로 요청한다. 이미 착수한 작업에 중단 신호가 필요하면 앱에서 협력 취소 방식을 정한다. [팬아웃 API와 준비 상태](../crates/ruvent-proxy/README.md)
 
-* 핸들러의 끝은 셋이다: `Ok(())`(완료, 영구 실패도 실패 후속과 함께 완료), `Err(Retry::later(지연))`(기본, 이벤트
-  탓 아님: 실패 횟수 그대로), `Err(Retry::failed(지연))`(이벤트 탓: 실패 횟수가 오른다). 몇 번까지인지는 핸들러가
-  `cx.failures()`를 보고 정한다. 서버는 세기만 하고 격리도 만료도 하지 않는다(계획 9.15). 그만둘 때는 `Ok(())`로 완료하고,
-  필요하면 실패 후속을 함께 낸다.
-* lease(기본 30초)는 SDK가 절반마다 자동으로 연장한다. 작업의 최대 시간은 실행 한도(이벤트 워커 30초,
-  `Service::executor` 1시간)다. 넘으면 끊고 `Release{실패 = 예}`로 돌려준다. 미확인 버퍼가 차거나 서버가 없어 `cx.send`가
-  기다리다 넘긴 실행은 실패로 세지 않는다.
-* 슬롯 P(`Service::slots`)를 서버들의 창에 나눈다. 창의 합은 P를 넘지 않고, 굶는 서버(`Pending`)가 있으면 슬롯
-  하나씩 옮긴다(계획 2.4).
-* 비가역 부작용과 덮어쓰기는 업무 키의 유일 제약이나 하류 멱등 키로 막는다. 펜싱 값은 없다: 착수의 이름은 (이벤트 id,
-  워커 uuid)이고(`cx.worker()`), lease가 끝난 실행과 같은 워커의 다음 실행은 이름이 같다(계획 9.16).
-  `Context::key()`(작업 키)는 회수와 재기동에도 바뀌지 않는다.
+## 요청이 끝나지 않을 때
+
+| 관찰한 상태 | 확인할 곳 |
+| --- | --- |
+| 구독 확인이 오지 않음 | 서버 주소와 관찰 자격의 `subscribe` 권한. 서버 여러 대를 쓴다면 요청이 등록될 주소에서 확인이 왔는지 점검 |
+| 생산자의 `send`가 계속 기다림 | 서버 연결 상태와 `Producer::unacked()`. 미확인 버퍼가 가득 차면 자리가 날 때까지 대기 |
+| 요청이 등록됐는데 워커가 시작하지 않음 | 처리기의 타입과 채널 조건, `Worker::refused()`, `Worker::admission()`의 후보·착수 대기·실행 건수, TCP 본문 상한 |
+| 결과가 중간에 끊기고 `Observed::Gap`이 옴 | 관찰 연결의 재접속 여부. 끊긴 구간은 다시 오지 않으므로 결과를 저장하는 앱이라면 업무 키로 조회 |
+| 실패 횟수가 계속 증가함 | lease와 처리기 실행 한도, `Retry::failed`를 반환하는 조건, 앱의 재시도 상한과 영구 실패 결과 |
