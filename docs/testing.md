@@ -37,7 +37,7 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 | server | `-p ruvent-server` | 실제 TCP 서버 |
 | client SDK | `-p ruvent-client` | 서버 목록, 재접속, 생산자, 워커 창 규칙 |
 | proxy | `-p ruvent-proxy` | 프록시 골조: 구독 장부와 health 단위, 팬아웃(SDK `Local`), 실제 이벤트 서버(서버 2대, 상향 상실, UUIDv7이 아닌 채널)에 붙인 인수 |
-| graph | `-p ruvent-graph` | 노드별 입력·본체·출력 전이, 합류 경합, 안정적인 전송 ID와 TCP 후속 등록 |
+| graph | `-p ruvent-graph` | 합류와 마감, 다중 게이트와 효과 복구, 실행 어댑터, TCP 후속 등록 |
 
 ## 수준
 
@@ -56,7 +56,7 @@ cargo run --release -p ruvent --example bench   # 측정: 수명 주기, 장부 
 | 결정 | 테스트 |
 | --- | --- |
 | 코어 모듈은 아래로만 의존한다(`names` ← `envelope` ← `journal`·`snapshot` ← `engine` ← `methods`). 로그(`journal`)와 엔진(`engine`)의 하위 모듈은 하위 계층 표가 정한 것만 부른다 | `modules_depend_only_downward`, `every_module_is_in_the_layer_table_and_no_layer_is_stale`, `the_parts_of_the_log_and_the_engine_name_only_the_parts_they_may` |
-| 어느 라이브러리도 폴링하지 않고, 타이머는 선언된 곳뿐이다(스냅샷 단위 나이, 엔진의 기한 휠, 핸드셰이크 기한, 닫기 기한, SDK의 재접속 백오프·자동 연장·종료 유예·실행 한도. 프록시 골조는 타이머가 없다) | `nothing_polls_and_every_timer_is_declared` |
+| 라이브러리에서 폴링을 금지하고 선언된 타이머만 허용한다(스냅샷 단위 나이, 엔진의 기한 휠, 핸드셰이크 기한, 닫기 기한, SDK의 재접속 백오프·자동 연장·종료 유예·실행 한도, 그래프의 외부 호출 제한. 프록시 골조는 타이머가 없다) | `nothing_polls_and_every_timer_is_declared` |
 | 영속 로그는 기록 태스크 한 곳에서만, 한 번에 한 비행만 쓴다. 체크포인트 작성기와 잡일(이주·삭제)도 각각 한 곳이다 | `the_journal_is_written_from_one_place` |
 | 엔진 상태의 소유자는 엔진 태스크 하나다 | `the_engine_state_has_one_owner` |
 | 라이브러리에 `unsafe`·터미널 출력·`todo!`가 없다 | `no_library_has_unsafe_or_writes_to_the_terminal` |
@@ -303,6 +303,19 @@ FIN 없는 조용한 끊김(M8-8)은 프로세스 안에서 만들 수 없다. �
 | 전송 봉투와 완료 목록 사전 검증 | `codec_checks_shape_and_preflights_the_whole_batch` |
 | 실제 TCP 연결의 부모 완료와 후속 영수증 재생 | `tcp_complete_replays_the_committed_fan_out_and_joins_once` |
 | 잘못된 후속 묶음 전체 거부와 실패 이벤트 | `invalid_batch_completes_into_a_claimable_dead_letter_without_partially_emitting` |
+| 바로 실행할 입력에서는 마감 이벤트 생략 | `complete_input_does_not_register_a_deadline` |
+| 비동기 입력 자리 예약과 수신함 마감 공유 | `independently_registered_inputs_reserve_slots_and_share_one_deadline` |
+| 묶음 안의 필수 전달과 선택 전달 한도 | `required_delivery_precedes_optional_overflow_in_the_same_batch` |
+| 정상 종료 뒤 효과·형제 게이트 복원과 실패 기록 | `normal_stop_drains_committed_effects_and_previously_registered_gates` |
+| 프로세스·HTTP·TCP의 본체 JSON 계약 | `tcp_http_and_process_use_the_same_json_input_contract` |
+| 외부 게이트에 원래 인자와 본체 결과 전달 | `external_gate_receives_original_inputs_and_body_result` |
+| 외부 실행 제한이 본체 결과를 확정하지 않음 | `external_timeouts_do_not_commit_a_body_result` |
+| TCP 원장의 지연 등록과 대기 중 워커 슬롯 반환 | `ledger_delays_input_expiry_without_holding_a_worker_slot` |
+| HTTP 효과 재시도의 ID 유지와 성공한 형제 효과 보존 | `failed_http_effect_reuses_its_id_and_keeps_the_successful_sibling` |
+| 본체와 게이트 실행을 막아도 TCP 원장의 그래프 전이 슬롯 반환 | `tcp_transition_slots_clear_while_body_and_gate_executors_are_occupied` |
+| 입력 결과의 경합 시 재실행과 기존 입력의 중복 적재 방지 | `stale_input_results_restart_execution_without_accepting_the_input_twice` |
+| 실행과 결과를 분리한 게이트·효과의 정상 종료 후 복구 | `phased_finalizers_remain_recoverable_after_stop` |
+| 단일 본체 결과를 공유한 다중 게이트의 복원과 하류 합류 | `shared_body_result_survives_gate_fanout_restore_and_downstream_join` |
 
 ## 워커가 선택한 이벤트의 착수
 

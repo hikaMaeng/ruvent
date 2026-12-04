@@ -8,13 +8,16 @@
 //!
 //! Preflight the entire batch with [Transport::validate_followups] before
 //! saving a receipt. An incompatible incoming envelope or an invalid
-//! committed batch completes into a claimable dead letter. The three graph
+//! committed batch completes into a claimable dead letter. The graph
 //! services leave it queued. An operator can claim the configured dead-letter
 //! type, persist the decoded rejection, and use the parent ID to inspect the
 //! stored run. Re-register the parent from its original record once the
 //! wire configuration or application state has been repaired.
 
-use crate::{Event, Stage};
+mod pool;
+
+use crate::{Event, EventKind, ExecutionStep, Stage};
+use pool::ExecutionPool;
 use ruvent_client::producer::{Producer, ProducerError, Sent};
 use ruvent_client::worker::{Context, Retry, Service};
 use ruvent_contract::{Channel, Envelope, EventId, Kind};
@@ -28,18 +31,21 @@ use std::time::Duration;
 
 const WIRE_VERSION: u8 = 1;
 const DEFAULT_TYPES: [u16; 3] = [0x6701, 0x6702, 0x6703];
+const DEFAULT_EXECUTION_TYPES: [u16; 4] = [0x6704, 0x6705, 0x6706, 0x6707];
 const DEFAULT_DEAD_LETTER_TYPE: u16 = 0x67ff;
 
 #[derive(Clone)]
 pub struct Transport {
     channel: Channel,
     types: [u16; 3],
+    execution_types: [u16; 4],
     dead_letter_type: u16,
     max_follow_ups: usize,
     max_event_bytes: usize,
 }
 
-/// Independent execution limits for the three role lanes.
+/// Slot counts for each role. Transition lanes and their execution lanes use
+/// separate slots. Effects get their own execution lane with the output limit.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkerSlotConfig {
     pub input: u32,
@@ -116,22 +122,25 @@ impl Transport {
         if !channel.is_valid() {
             return Err(TransportError::Invalid("graph channel must be a UUIDv7"));
         }
-        Ok(Self { channel, types: DEFAULT_TYPES, dead_letter_type: DEFAULT_DEAD_LETTER_TYPE, max_follow_ups: 1024, max_event_bytes: 4096 })
+        Ok(Self { channel, types: DEFAULT_TYPES, execution_types: DEFAULT_EXECUTION_TYPES, dead_letter_type: DEFAULT_DEAD_LETTER_TYPE, max_follow_ups: 1024, max_event_bytes: 4096 })
     }
 
     /// Choose application-owned type codes in input, body, output order.
     pub fn with_types(mut self, types: [u16; 3]) -> Result<Self, TransportError> {
-        if types.contains(&0) || types.contains(&self.dead_letter_type) || types[0] == types[1] || types[0] == types[2] || types[1] == types[2] {
-            return Err(TransportError::Invalid("graph event types must be distinct from each other, zero, and the dead-letter type"));
-        }
+        validate_types(types, self.execution_types, self.dead_letter_type)?;
         self.types = types;
         Ok(self)
     }
 
+    /// Choose executor type codes in input gate, body, output gate, effect order.
+    pub fn with_execution_types(mut self, types: [u16; 4]) -> Result<Self, TransportError> {
+        validate_types(self.types, types, self.dead_letter_type)?;
+        self.execution_types = types;
+        Ok(self)
+    }
+
     pub fn with_dead_letter_type(mut self, event_type: u16) -> Result<Self, TransportError> {
-        if event_type == 0 || self.types.contains(&event_type) {
-            return Err(TransportError::Invalid("dead-letter type must be nonzero and distinct from graph event types"));
-        }
+        validate_types(self.types, self.execution_types, event_type)?;
         self.dead_letter_type = event_type;
         Ok(self)
     }
@@ -165,12 +174,18 @@ impl Transport {
     }
 
     pub fn envelope(&self, event: &Event) -> Result<Envelope, TransportError> {
+        validate_kind(event)?;
         let id = event_id(event)?;
         let payload = serde_json::to_vec(&Outgoing { version: WIRE_VERSION, event }).map_err(TransportError::Json)?;
         if payload.len() > self.max_event_bytes {
             return Err(TransportError::Invalid("graph event exceeds the payload limit"));
         }
-        Ok(Envelope::claimable(self.channel, self.event_type(&event.stage), payload).with_id(id))
+        let envelope = Envelope::claimable(self.channel, self.event_type(event), payload).with_id(id);
+        if event.not_before_ms.is_some() {
+            Ok(envelope.with_not_before(event.remaining_delay()))
+        } else {
+            Ok(envelope)
+        }
     }
 
     pub fn decode(&self, envelope: &Envelope) -> Result<Event, TransportError> {
@@ -181,9 +196,10 @@ impl Transport {
         if version != WIRE_VERSION {
             return Err(TransportError::Invalid("unsupported graph wire version"));
         }
-        if envelope.event_type != self.event_type(&event.stage) || envelope.id != event_id(&event)? {
+        if envelope.event_type != self.event_type(&event) || envelope.id != event_id(&event)? {
             return Err(TransportError::Invalid("graph envelope type or ID conflicts with its payload"));
         }
+        validate_kind(&event)?;
         Ok(event)
     }
 
@@ -197,35 +213,59 @@ impl Transport {
         producer.send_committed(self.envelope(event)?).await.map_err(TransportError::Send)
     }
 
-    /// Install one service per role. The handler must return an already persisted
-    /// completion list or release the event with Retry.
-    pub fn services<F, Fut>(&self, slots: WorkerSlotConfig, handler: F) -> [Service; 3]
+    /// Install transition and execution services. The handler returns already
+    /// persisted follow-ups, or releases the current event with Retry.
+    pub fn services<F, Fut>(&self, slots: WorkerSlotConfig, handler: F) -> [Service; 7]
     where
         F: Fn(Event) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<Event>, Retry>> + Send + 'static,
     {
+        self.services_with_failures(slots, move |event, _| handler(event))
+    }
+
+    /// As in `services`, with the ledger's observed failure count for the claim.
+    pub fn services_with_failures<F, Fut>(&self, slots: WorkerSlotConfig, handler: F) -> [Service; 7]
+    where
+        F: Fn(Event, u16) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Event>, Retry>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
-        std::array::from_fn(|index| {
+        let lanes = self.types.into_iter().chain(self.execution_types).zip([slots.input, slots.body, slots.output, slots.input, slots.body, slots.output, slots.output]);
+        let mut lanes = lanes.enumerate();
+        std::array::from_fn(|_| {
+            let (index, (event_type, limit)) = lanes.next().expect("one entry per service");
+            let pool = (index >= self.types.len()).then(|| Arc::new(ExecutionPool::new(limit)));
             let transport = self.clone();
             let handler = handler.clone();
-            Service::new(self.channel).slots([slots.input, slots.body, slots.output][index]).lease(slots.lease).run_limit(slots.run_limit).on(self.types[index], move |context| {
+            Service::new(self.channel).slots(limit).lease(slots.lease).run_limit(slots.run_limit).on(event_type, move |context| {
                 let transport = transport.clone();
                 let handler = handler.clone();
-                async move { transport.complete(context, handler.as_ref()).await }
+                let pool = pool.clone();
+                async move { transport.complete(context, handler, pool.as_deref()).await }
             })
         })
     }
 
-    async fn complete<F, Fut>(&self, context: Context, handler: &F) -> Result<(), Retry>
+    async fn complete<F, Fut>(&self, context: Context, handler: Arc<F>, pool: Option<&ExecutionPool>) -> Result<(), Retry>
     where
-        F: Fn(Event) -> Fut,
-        Fut: Future<Output = Result<Vec<Event>, Retry>>,
+        F: Fn(Event, u16) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Event>, Retry>> + Send + 'static,
     {
         let event = match self.decode(context.event()) {
             Ok(event) => event,
             Err(error) => return self.reject(&context, RejectedPhase::Envelope, error),
         };
-        let committed = handler(event.clone()).await?;
+        let remaining = event.remaining_delay();
+        if !remaining.is_zero() {
+            return Err(Retry::later(remaining));
+        }
+        let failures = context.failures();
+        let work_event = event.clone();
+        let work = async move { handler(work_event, failures).await };
+        let committed = match pool {
+            Some(pool) => pool.run(work).await?,
+            None => work.await?,
+        };
         let followups = match self.followup_envelopes(&event, &committed) {
             Ok(followups) => followups,
             Err(error) => return self.reject(&context, RejectedPhase::FollowUps, error),
@@ -250,12 +290,17 @@ impl Transport {
         Ok(())
     }
 
-    fn event_type(&self, stage: &Stage) -> u16 {
-        self.types[match stage {
+    fn event_type(&self, event: &Event) -> u16 {
+        let index = match event.stage {
             Stage::Input => 0,
             Stage::Body => 1,
             Stage::Output => 2,
-        }]
+        };
+        if event.step == ExecutionStep::Execute {
+            self.execution_types[if event.kind == EventKind::Effect { 3 } else { index }]
+        } else {
+            self.types[index]
+        }
     }
 
     fn followup_envelopes(&self, parent: &Event, children: &[Event]) -> Result<Vec<Envelope>, TransportError> {
@@ -277,6 +322,28 @@ impl Transport {
                 Ok(envelope)
             })
             .collect()
+    }
+}
+
+fn validate_types(transitions: [u16; 3], executions: [u16; 4], dead_letter: u16) -> Result<(), TransportError> {
+    let mut seen = HashSet::new();
+    if transitions.into_iter().chain(executions).chain([dead_letter]).all(|kind| kind != 0 && seen.insert(kind)) {
+        Ok(())
+    } else {
+        Err(TransportError::Invalid("graph event type codes must be distinct and nonzero"))
+    }
+}
+
+fn validate_kind(event: &Event) -> Result<(), TransportError> {
+    let valid = match event.kind {
+        EventKind::Standard => event.not_before_ms.is_none(),
+        EventKind::Deadline => event.stage == Stage::Input && event.step == ExecutionStep::Transition && event.not_before_ms.is_some(),
+        EventKind::Gate | EventKind::Effect => event.stage == Stage::Output && event.not_before_ms.is_none(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(TransportError::Invalid("graph event kind conflicts with its stage or schedule"))
     }
 }
 

@@ -1,10 +1,13 @@
+use crate::{
+    execution::EXECUTION,
+    policy::{ALL_OF, INPUT_OPTIONS, OUTPUT_OPTIONS},
+    Action,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-
-const INPUT_OPTIONS: &str = "$ruventInput";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -16,6 +19,17 @@ pub enum Error {
     Stale,
     Stopped,
     Executor(String),
+    Retryable(String),
+    Contract(String),
+    Capacity,
+    InputExpired,
+    NotDue(u64),
+}
+
+impl Error {
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Stale | Self::Retryable(_) | Self::Capacity | Self::NotDue(_))
+    }
 }
 
 impl fmt::Display for Error {
@@ -27,6 +41,11 @@ impl fmt::Display for Error {
             Self::Stale => formatter.write_str("input gate snapshot has changed"),
             Self::Stopped => formatter.write_str("graph run has stopped"),
             Self::Executor(message) => write!(formatter, "graph executor: {message}"),
+            Self::Retryable(message) => write!(formatter, "temporary execution failure: {message}"),
+            Self::Contract(message) => write!(formatter, "execution contract: {message}"),
+            Self::Capacity => formatter.write_str("input capacity exceeded"),
+            Self::InputExpired => formatter.write_str("input wait expired"),
+            Self::NotDue(ms) => write!(formatter, "scheduled input not due for {ms} ms"),
         }
     }
 }
@@ -42,6 +61,23 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn snapshot_version(&self) -> i16 {
+        let extended = self.nodes.values().any(|node| {
+            let input = &node.input.config;
+            input.get(INPUT_OPTIONS).and_then(|options| options.get("policy")).is_some_and(|value| !value.is_null())
+                || input.get(EXECUTION).is_some()
+                || input.get(INPUT_OPTIONS).and_then(|options| options.get("config")).and_then(|config| config.get(EXECUTION)).is_some()
+                || node.body.config.get(EXECUTION).is_some()
+                || node.output.config.get(OUTPUT_OPTIONS).is_some()
+                || node.output.config.get(EXECUTION).is_some()
+        });
+        if extended {
+            crate::POLICY_SNAPSHOT_VERSION
+        } else {
+            crate::OLDEST_SNAPSHOT_VERSION
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.project.is_empty() || self.revision.is_empty() || self.entries.is_empty() || self.max_activations == 0 {
             return Err(Error::Invalid("empty project, revision, entries or activation budget".into()));
@@ -56,7 +92,17 @@ impl Plan {
             if node.targets.iter().any(|target| !self.nodes.contains_key(target)) {
                 return Err(Error::Invalid("unknown target node".into()));
             }
-            node.input.input_options()?;
+            let input = node.input.input_options()?;
+            if node.input.implementation == ALL_OF && input.policy.as_ref().is_none_or(|policy| policy.required.is_empty()) {
+                return Err(Error::Invalid("all-of input requires at least one kind".into()));
+            }
+            Binding { implementation: node.input.implementation.clone(), config: input.config }.execution()?;
+            node.body.execution()?;
+            let output = node.output.output_options()?;
+            if output.gates.handlers.len() > 1024 {
+                return Err(Error::Invalid("too many output gate handlers".into()));
+            }
+            Binding { implementation: node.output.implementation.clone(), config: output.config }.execution()?;
         }
         Ok(())
     }
@@ -70,49 +116,11 @@ pub struct Node {
     pub targets: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub implementation: String,
     #[serde(default)]
     pub config: Value,
-}
-
-impl Binding {
-    /// Limit an input gate to the named message kinds. Its executor still receives
-    /// the original config. Include every kind that can invalidate a pending decision.
-    pub fn with_observed_input_kinds(mut self, kinds: impl IntoIterator<Item = impl Into<String>>) -> Result<Self> {
-        let kinds: Vec<String> = kinds.into_iter().map(Into::into).collect();
-        let config = self.input_options()?.config.clone();
-        self.config = serde_json::json!({
-            (INPUT_OPTIONS): {"observeKinds": kinds, "config": config}
-        });
-        self.input_options()?;
-        Ok(self)
-    }
-
-    pub(crate) fn input_options(&self) -> Result<InputOptions<'_>> {
-        let Some(options) = self.config.get(INPUT_OPTIONS) else {
-            return Ok(InputOptions { kinds: None, config: &self.config });
-        };
-        let options = options.as_object().ok_or_else(|| Error::Invalid("input options must be an object".into()))?;
-        let kinds = options.get("observeKinds").and_then(Value::as_array).ok_or_else(|| Error::Invalid("observeKinds must be an array of input kinds".into()))?;
-        let mut unique = BTreeSet::new();
-        if kinds.is_empty() || kinds.iter().any(|kind| kind.as_str().is_none_or(|kind| kind.trim().is_empty() || !unique.insert(kind))) {
-            return Err(Error::Invalid("observeKinds must contain distinct, nonempty input kinds".into()));
-        }
-        Ok(InputOptions { kinds: Some(kinds), config: options.get("config").unwrap_or(&Value::Null) })
-    }
-}
-
-pub(crate) struct InputOptions<'a> {
-    kinds: Option<&'a [Value]>,
-    pub(crate) config: &'a Value,
-}
-
-impl InputOptions<'_> {
-    pub(crate) fn observes(&self, kind: &str) -> bool {
-        self.kinds.is_none_or(|kinds| kinds.iter().any(|candidate| candidate.as_str() == Some(kind)))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +150,57 @@ pub struct Event {
     pub node: String,
     pub group: String,
     pub stage: Stage,
+    #[serde(default, skip_serializing_if = "EventKind::is_standard")]
+    pub kind: EventKind,
+    #[serde(default, skip_serializing_if = "ExecutionStep::is_transition")]
+    pub step: ExecutionStep,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
+}
+
+impl Event {
+    pub fn remaining_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.not_before_ms.unwrap_or(0).saturating_sub(now_ms()))
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStep {
+    #[default]
+    Transition,
+    Execute,
+    Result,
+}
+
+impl ExecutionStep {
+    fn is_transition(&self) -> bool {
+        *self == Self::Transition
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    #[default]
+    Standard,
+    Deadline,
+    Gate,
+    Effect,
+}
+
+impl EventKind {
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+
+    pub fn is_finalizer(self) -> bool {
+        matches!(self, Self::Gate | Self::Effect)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +222,7 @@ pub struct Activation {
     pub group: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Inbox {
     pub project: String,
     pub run: String,
@@ -180,7 +239,8 @@ pub struct Inbox {
     pub arrived: Option<Message>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
 pub enum Input {
     Wait {
         state: Value,
@@ -200,18 +260,26 @@ pub enum Input {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", content = "value", rename_all = "snake_case")]
 pub enum Output {
     Emit(Vec<Delivery>),
     Stop(Value),
+    Actions(Vec<Action>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivery {
     pub to: String,
     pub kind: String,
     pub group: String,
     pub value: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EffectContext {
+    pub id: String,
+    pub activation: Activation,
 }
 
 /// The application selects independently versioned role implementations using each binding.
@@ -220,4 +288,12 @@ pub trait Executor: Send + Sync {
     async fn input(&self, binding: &Binding, snapshot: &Inbox) -> Result<Input>;
     async fn body(&self, binding: &Binding, context: &Activation, inputs: &[Message]) -> Result<Value>;
     async fn output(&self, binding: &Binding, context: &Activation, result: &Value) -> Result<Output>;
+
+    async fn output_with_inputs(&self, binding: &Binding, context: &Activation, _inputs: &[Message], result: &Value) -> Result<Output> {
+        self.output(binding, context, result).await
+    }
+
+    async fn effect(&self, binding: &Binding, _context: &EffectContext, _value: &Value) -> Result<()> {
+        Err(Error::Contract(format!("unknown effect implementation {}", binding.implementation)))
+    }
 }

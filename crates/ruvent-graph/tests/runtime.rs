@@ -71,6 +71,14 @@ impl Executor for TestExecutor {
     }
 }
 
+fn legacy_run(plan: Plan, id: String) -> Result<Run> {
+    let mut snapshot = serde_json::to_value(Run::new(plan, id)?).unwrap();
+    let fields = snapshot.as_object_mut().unwrap();
+    fields.remove("split_execution");
+    fields.remove("result_references");
+    Ok(serde_json::from_value(snapshot).unwrap())
+}
+
 async fn apply(run: &mut Run, event: &Event, executor: &impl Executor) -> Result<Vec<Event>> {
     match run.prepare(event)? {
         Preparation::Replay(events) => Ok(events),
@@ -89,7 +97,7 @@ fn query() -> Message {
 #[tokio::test]
 async fn continuation_fanout_reverse_join_restart_and_replay() -> Result<()> {
     let executor = TestExecutor::default();
-    let mut run = Run::new(diamond(), "test".into())?;
+    let mut run = legacy_run(diamond(), "test".into())?;
     let ingress = run.register_input("start", query())?;
     assert_eq!(ingress, run.register_input("start", query())?);
     let mut conflict = query();
@@ -141,8 +149,8 @@ async fn continuation_fanout_reverse_join_restart_and_replay() -> Result<()> {
 async fn output_validation_is_atomic_and_run_ids_namespace_events() -> Result<()> {
     let mut plan = diamond();
     plan.nodes.get_mut("start").expect("start").output.config = json!(["a", "join"]);
-    let mut run = Run::new(plan.clone(), "one".into())?;
-    let mut other = Run::new(plan, "two".into())?;
+    let mut run = legacy_run(plan.clone(), "one".into())?;
+    let mut other = legacy_run(plan, "two".into())?;
     let entry = run.register_input("start", query())?;
     let other_entry = other.register_input("start", query())?;
     assert_ne!(entry.id, other_entry.id);
@@ -161,7 +169,7 @@ async fn self_delivery_consumes_activation_budget_and_null_stop_survives_storage
     let mut plan = diamond();
     plan.nodes = [("start".into(), node(&["types", "identity", "fanout"], &["start"], &["start"]))].into();
     plan.max_activations = 2;
-    let mut run = Run::new(plan.clone(), "loop".into())?;
+    let mut run = legacy_run(plan.clone(), "loop".into())?;
     let mut seed = query();
     seed.kind = "start".into();
     run.register_input("start", seed.clone())?;
@@ -174,7 +182,7 @@ async fn self_delivery_consumes_activation_budget_and_null_stop_survives_storage
     assert_eq!(executor.body_calls.load(Ordering::Relaxed), 2);
 
     plan.nodes.get_mut("start").expect("start").output.implementation = "null".into();
-    let mut null = Run::new(plan, "null".into())?;
+    let mut null = legacy_run(plan, "null".into())?;
     null.register_input("start", seed)?;
     for _ in 0..3 {
         let event = null.ready().remove(0);
@@ -189,7 +197,7 @@ async fn one_output_sends_two_distinct_messages_to_the_same_inbox() -> Result<()
     let mut plan = diamond();
     plan.nodes = [("start".into(), node(&["types", "identity", "fanout"], &["join"], &["query"])), ("join".into(), node(&["types", "identity", "stop"], &[], &["start", "start"]))].into();
     plan.nodes.get_mut("start").expect("start").output.config = json!(["join", "join"]);
-    let mut run = Run::new(plan, "two-messages".into())?;
+    let mut run = legacy_run(plan, "two-messages".into())?;
     let entry = run.register_input("start", query())?;
     let executor = TestExecutor::default();
     let body = apply(&mut run, &entry, &executor).await?.remove(0);
@@ -259,7 +267,7 @@ impl Executor for ScopedReviewGate {
 #[tokio::test]
 async fn unrelated_deliveries_cannot_invalidate_a_scoped_input_decision() -> Result<()> {
     for accept_before_preparing in [false, true] {
-        let mut run = Run::new(scoped_review()?, "scoped-observation".into())?;
+        let mut run = legacy_run(scoped_review()?, "scoped-observation".into())?;
         let evidence = run.register_input("start", query())?;
         assert!(run.accept_delivery(&evidence)?);
         let Preparation::Work(work) = run.prepare(&evidence)? else {
@@ -288,7 +296,7 @@ async fn unrelated_deliveries_cannot_invalidate_a_scoped_input_decision() -> Res
 
 #[tokio::test]
 async fn observed_withdrawals_invalidate_a_scoped_input_decision() -> Result<()> {
-    let mut run = Run::new(scoped_review()?, "scoped-withdrawal".into())?;
+    let mut run = legacy_run(scoped_review()?, "scoped-withdrawal".into())?;
     let evidence = run.register_input("start", query())?;
     assert!(run.accept_delivery(&evidence)?);
     let Preparation::Work(work) = run.prepare(&evidence)? else {
@@ -311,7 +319,7 @@ async fn observed_withdrawals_invalidate_a_scoped_input_decision() -> Result<()>
 
 #[tokio::test]
 async fn accepting_a_withdrawal_invalidates_a_prepared_decision_across_storage_restore() -> Result<()> {
-    let mut run = Run::new(diamond(), "withdrawal".into())?;
+    let mut run = legacy_run(diamond(), "withdrawal".into())?;
     let evidence = run.register_input("start", query())?;
     assert!(run.accept_delivery(&evidence)?);
     let Preparation::Work(work) = run.prepare(&evidence)? else { panic!("evidence not yet decided") };
@@ -363,7 +371,7 @@ impl Executor for ReadOnlyGate {
 #[tokio::test]
 async fn read_only_rechecks_require_an_explicit_progress_decision() -> Result<()> {
     for continue_once in [false, true] {
-        let mut run = Run::new(diamond(), "read-only".into())?;
+        let mut run = legacy_run(diamond(), "read-only".into())?;
         let ingress = run.register_input("start", query())?;
         let executor = ReadOnlyGate { continue_once };
         let followups = apply(&mut run, &ingress, &executor).await?;

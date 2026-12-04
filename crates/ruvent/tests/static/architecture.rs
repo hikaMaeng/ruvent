@@ -194,6 +194,7 @@ fn workspace_library() -> Vec<Source> {
 /// | `ruvent-client/worker/extend.rs` `time::sleep(` | the automatic extension: one one-shot sleep to the earliest `Extend` due (half a lease), none while no run is due (2.4, B7) |
 /// | `ruvent-client/worker/shutdown.rs` `time::sleep(` | the shutdown grace: armed only while shutting down (2.9 "종료") |
 /// | `ruvent-client/worker/run.rs` `time::timeout(` | a handler's run limit: past it the run is cut off and released (B7; the lease is no longer the run limit) |
+/// | `ruvent-graph/execution.rs` `time::timeout(` | one execution adapter call, including its response |
 /// | `ruvent-server/connection/handshake.rs` `time::timeout(` | how long a new connection has to say hello |
 /// | `ruvent-server/connection/close.rs` `time::timeout(` | the deadline of a staged close after `Bye` (2.2, S20) |
 ///
@@ -206,6 +207,7 @@ const TIMERS: &[(&str, &str, usize)] = &[
     ("ruvent-client/worker/extend.rs", "time::sleep(", 1),
     ("ruvent-client/worker/shutdown.rs", "time::sleep(", 1),
     ("ruvent-client/worker/run.rs", "time::timeout(", 1),
+    ("ruvent-graph/execution.rs", "time::timeout(", 1),
     ("ruvent-server/connection/handshake.rs", "time::timeout(", 1),
     ("ruvent-server/connection/close.rs", "time::timeout(", 1),
 ];
