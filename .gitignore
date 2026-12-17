@@ -1,4 +1,7 @@
 /target
+/target-review/
+/data/journal/
+/data/snapshots/
 *.journal
 *.journal.tmp
 __pycache__/

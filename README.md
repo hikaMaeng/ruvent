@@ -31,6 +31,21 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 서버는 `127.0.0.1:7400`에서 ruvent 바이너리 프로토콜을 받는다. 예제는 실행 디렉터리 아래 `data/journal`과 `data/snapshots`를 쓴다.
 워커와 요청 코드를 함께 돌려 보려면 [실행 예제](docs/usage.md#첫-요청을-끝까지-실행하기)를 사용한다.
 
+## 앱에서 릴리스 사용하기
+
+TCP로 서버에 접속하는 앱은 `Cargo.toml`의 `[dependencies]`에 클라이언트와 계약 타입을 추가한다. 다음 예제는 [v0.2.1](https://github.com/hikaMaeng/ruvent/releases/tag/v0.2.1)로 두 크레이트의 버전을 고정한다.
+
+```toml
+ruvent-client = { git = "https://github.com/hikaMaeng/ruvent.git", tag = "v0.2.1", version = "=0.2.1", default-features = false }
+ruvent-contract = { git = "https://github.com/hikaMaeng/ruvent.git", tag = "v0.2.1", version = "=0.2.1" }
+```
+
+앱에서 `cargo build`를 실행한 뒤 `Cargo.lock`을 함께 커밋한다. 배포할 때는 `cargo build --locked`로 같은 커밋을 사용한다. 별도 서버가 필요하면 같은 태그에서 설치한다.
+
+```sh
+cargo install --git https://github.com/hikaMaeng/ruvent.git --tag v0.2.1 --locked ruvent-server
+```
+
 ## 문서
 
 | 읽으려는 내용 | 문서 |
@@ -64,4 +79,5 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 
 [apibondrust](https://github.com/hikaMaeng/apibondrust)는 LLM 요청을 받는 HTTP 게이트웨이와 추론 서버를 호출하는 워커를 분리한다.
 [ruvent-chat](https://github.com/hikaMaeng/ruvent-chat)은 방 명령을 착수용 이벤트로 처리하고 메시지를 방 채널로 발송하는 터미널 채팅 앱이다.
-두 앱은 `../ruvent`를 의존성으로 참조한다. [프로세스 배치와 당시 측정 기록](docs/overview.md#응용-사례)은 개요에 있다.
+
+Apibond는 Git 태그로 Ruvent를 가져온다. ruvent-chat은 두 저장소를 같은 디렉터리 아래에 두고 빌드한다. [응용 사례](docs/overview.md#응용-사례)에 앱별 의존성 설정과 당시 측정 결과를 정리했다.

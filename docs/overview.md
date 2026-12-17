@@ -63,6 +63,8 @@ SDK에 여러 서버를 주면 생산자는 그중 한 곳을 골라 등록하�
 
 [apibondrust](https://github.com/hikaMaeng/apibondrust)는 OpenAI Chat, Anthropic Messages, Responses, Embeddings 요청을 여러 추론 서버에 보내는 중계기다. 원본 [apibond](https://github.com/hikaMaeng/apibond)의 HTTP 접수 부분과 추론 호출 부분을 각각 프로세스로 나눴다.
 
+[apibondrust의 Cargo 설정](https://github.com/hikaMaeng/apibondrust/blob/main/Cargo.toml)은 Ruvent의 Git 태그를 지정한다. Cargo가 코드를 내려받으므로 앱을 빌드할 때 별도 Ruvent 작업 폴더가 필요 없다.
+
 | 프로그램 | 맡은 일 |
 | --- | --- |
 | `apibond-gateway` | 요청 채널을 구독한 뒤 HTTP 요청을 착수용 이벤트로 등록 |
@@ -77,4 +79,4 @@ ruvent 5.1을 사용한 당시 단위 시험은 68개가 통과했다(`tests/rep
 
 2026-11-27의 기록에는 기본 시험 82개 통과와 측정 시험 2개 제외가 남아 있다(`docs/reports/test-2026-11-27-split.txt`). 세 프로그램을 따로 띄우고 참가자 20명에게 메시지를 보낸 시험의 전달 지연은 p50 406 µs, p99 520 µs였다(`docs/reports/measure-2026-11-27-split.txt`).
 
-두 앱을 빌드하려면 각 저장소를 `ruvent`와 같은 부모 디렉터리에 받는다. 앱의 Cargo 설정은 `../ruvent`를 참조한다.
+[ruvent-chat의 Cargo 설정](https://github.com/hikaMaeng/ruvent-chat/blob/main/Cargo.toml)은 `../ruvent/crates/` 아래를 참조한다. 두 저장소를 같은 부모 디렉터리에 받는다.
