@@ -37,6 +37,7 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 | --- | --- |
 | 작업과 발송의 차이, 요청·응답, 실패와 재실행 | [개요](docs/overview.md) |
 | 첫 요청 실행, TCP 배치, 처리기와 프록시 작성 | [사용법](docs/usage.md) |
+| 요청 한도, 중복 실행, 재시도 종료, 워커 증설 | [프록시와 워커 구현 지침](docs/proxy-worker.md) |
 | 연결 역할과 메서드, 구독 확인, 커밋과 오류 | [API 계약](docs/api.md) |
 | 엔진과 크레이트의 경계, 엔벨롭과 저널 형식 | [구조](docs/architecture.md) |
 | 착수 경쟁, 본문 읽기, 파일 복구를 코드에서 따라가는 법 | [내부 동작](docs/internals.md) |

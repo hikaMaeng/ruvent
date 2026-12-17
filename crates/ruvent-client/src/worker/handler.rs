@@ -23,16 +23,17 @@ where
     Arc::new(move |context| Box::pin(function(context)))
 }
 
-/// "Do it again later": the two non-complete ends of a handler (2.9).
+/// A handler requests another attempt by returning `Err(Retry)`.
 ///
 /// | end | sends | failure count |
 /// | --- | --- | --- |
 /// | `Ok(())` (success, or a permanent failure with failure follow-ups) | `Complete` with the follow-ups | n/a |
-/// | [`Retry::later`] (**the default**: not this event's fault, e.g. a downstream outage) | `Release{delay, failed: false}` | unchanged |
-/// | [`Retry::failed`] (handling this event failed) | `Release{delay, failed: true}` | rises; the server isolates at `isolate_after` |
+/// | [`Retry::later`] (e.g. a downstream outage) | `Release{delay, failed: false}` | unchanged |
+/// | [`Retry::failed`] (handling this event failed) | `Release{delay, failed: true}` | increases up to 65,535 |
 ///
-/// How often and how long to wait is the handler's call; how many failures
-/// isolate an event is the server's `isolate_after`. The SDK never counts.
+/// The handler decides when to stop. Check [`Context::failures`] and the
+/// application's deadline, queue any final failure result, and return `Ok(())`
+/// to complete the event. Repeated [`Retry::later`] calls leave the count unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Retry {
     /// `None`: the service's default delay.

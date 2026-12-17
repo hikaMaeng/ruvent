@@ -66,8 +66,9 @@ impl Context {
         &self.event.payload
     }
 
-    /// Failures counted against this event so far (lease expiries and
-    /// `Retry::failed`). Informational: the server isolates, not the SDK.
+    /// Lease expiries and failed releases so far, capped at 65,535.
+    /// The handler decides when to stop retrying. [`super::Retry::later`]
+    /// leaves this count unchanged.
     pub fn failures(&self) -> u16 {
         self.event.failures
     }

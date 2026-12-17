@@ -58,8 +58,8 @@ impl Default for ObserverConfig {
 pub enum Observed {
     /// A dispatch event, as sent.
     Delivery { server: Server, event: Envelope },
-    /// Claimable work on a subscribed channel: head and work key. With its
-    /// isolated bit set, the event was isolated (B6): the work gave up.
+    /// The header and work key of a claimable event on a subscribed channel.
+    /// Applications report a terminal failure with their own result event.
     Notice { server: Server, event: Envelope },
     /// Subscribed again on a new connection; `restarted`: the server restarted.
     Up { server: Server, restarted: bool },
