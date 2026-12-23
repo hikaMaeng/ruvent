@@ -34,7 +34,7 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 
 ## 앱에서 릴리스 사용하기
 
-이 문서는 저널을 제거한 현재 소스를 설명한다. 마지막 릴리스인 v0.2.1에는 저널이 있고 프로토콜도 wire v6이므로 현재 소스(wire v7)의 서버나 SDK와 섞어 쓸 수 없다. [바뀐 점과 업그레이드 절차](docs/proposals/remove-journal.md)
+이 문서는 저널을 제거한 0.3.0 소스를 설명한다. v0.2.1에는 저널이 있고 프로토콜도 wire v6이므로 0.3.0(wire v7)의 서버나 SDK와 섞어 쓸 수 없다. [바뀐 점과 업그레이드 절차](docs/proposals/remove-journal.md)
 
 TCP로 서버에 접속하는 앱은 `Cargo.toml`의 `[dependencies]`에 클라이언트와 계약 타입을 추가한다. 다음 예제는 [v0.2.1](https://github.com/hikaMaeng/ruvent/releases/tag/v0.2.1)로 두 크레이트의 버전을 고정한다.
 
