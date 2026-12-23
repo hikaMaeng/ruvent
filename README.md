@@ -36,17 +36,17 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 
 이 문서는 저널을 제거한 0.3.0 소스를 설명한다. v0.2.1에는 저널이 있고 프로토콜도 wire v6이므로 0.3.0(wire v7)의 서버나 SDK와 섞어 쓸 수 없다. [바뀐 점과 업그레이드 절차](docs/proposals/remove-journal.md)
 
-TCP로 서버에 접속하는 앱은 `Cargo.toml`의 `[dependencies]`에 클라이언트와 계약 타입을 추가한다. 다음 예제는 [v0.2.1](https://github.com/hikaMaeng/ruvent/releases/tag/v0.2.1)로 두 크레이트의 버전을 고정한다.
+TCP로 서버에 접속하는 앱은 `Cargo.toml`의 `[dependencies]`에 클라이언트와 계약 타입을 추가한다. 다음 예제는 [v0.3.0](https://github.com/hikaMaeng/ruvent/releases/tag/v0.3.0)로 두 크레이트의 버전을 고정한다.
 
 ```toml
-ruvent-client = { git = "https://github.com/hikaMaeng/ruvent.git", tag = "v0.2.1", version = "=0.2.1", default-features = false }
-ruvent-contract = { git = "https://github.com/hikaMaeng/ruvent.git", tag = "v0.2.1", version = "=0.2.1" }
+ruvent-client = { git = "https://github.com/hikaMaeng/ruvent.git", tag = "v0.3.0", version = "=0.3.0", default-features = false }
+ruvent-contract = { git = "https://github.com/hikaMaeng/ruvent.git", tag = "v0.3.0", version = "=0.3.0" }
 ```
 
 앱에서 `cargo build`를 실행한 뒤 `Cargo.lock`을 함께 커밋한다. 배포할 때는 `cargo build --locked`로 같은 커밋을 사용한다. 별도 서버가 필요하면 같은 태그에서 설치한다.
 
 ```sh
-cargo install --git https://github.com/hikaMaeng/ruvent.git --tag v0.2.1 --locked ruvent-server
+cargo install --git https://github.com/hikaMaeng/ruvent.git --tag v0.3.0 --locked ruvent-server
 ```
 
 ## 문서
