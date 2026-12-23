@@ -1,6 +1,6 @@
 [package]
 name = "ruvent"
-description = "Event server core: one envelope, a claimable queue and dispatch, seven methods, a journal."
+description = "Event server core: one envelope, a claimable queue and dispatch, all in memory."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,6 @@ workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
-parking_lot.workspace = true
 tokio.workspace = true
 ruvent-contract.workspace = true
 

@@ -1,4 +1,4 @@
-//! The operational snapshot. Not a method, and not the recovery journal.
+//! The operational snapshot. Not a method, and not a recovery log.
 //!
 //! The engine copies events of the configured types to a
 //! collector as they are registered — claimable and dispatch alike — without
@@ -10,7 +10,7 @@
 //! ```text
 //! "ruvsnap" 0x02                                   file header
 //! [len u32][crc32 u32] [count u32][item]…          one frame per file
-//! item = [2] envelope body, journal layout         claimable
+//! item = [2] envelope body, stored layout          claimable
 //!      | [3] envelope body, delivery layout        dispatch
 //! (item 1, a name definition, was format 1's: an envelope has no names now)
 //! ```
@@ -78,7 +78,7 @@ pub fn encode(events: &[Envelope]) -> Result<Vec<u8>, Malformed> {
     let mut count = 0u32;
     for event in events {
         let layout = match event.kind {
-            Kind::Claimable => Layout::Journal,
+            Kind::Claimable => Layout::Stored,
             Kind::Dispatch => Layout::Delivery,
         };
         items.put_u8(if event.kind == Kind::Claimable { CLAIMABLE } else { DISPATCH });
@@ -115,7 +115,7 @@ pub fn read(path: &Path) -> io::Result<Vec<Envelope>> {
         let mut events = Vec::new();
         for _ in 0..count {
             match reader.u8()? {
-                CLAIMABLE => events.push(body::decode(&mut reader, Layout::Journal)?),
+                CLAIMABLE => events.push(body::decode(&mut reader, Layout::Stored)?),
                 DISPATCH => events.push(body::decode(&mut reader, Layout::Delivery)?),
                 _ => return Err(Malformed::Forbidden("unknown snapshot item")),
             }

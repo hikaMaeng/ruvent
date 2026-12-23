@@ -27,7 +27,7 @@ pub struct Context {
     key: RunKey,
     messages: mpsc::Sender<Message>,
     producer: Option<Producer>,
-    /// Set while a send waits for a paused channel (B23).
+    /// Set while a send waits for room or a server (B23).
     blocked: Arc<AtomicBool>,
     /// Follow-ups, registered by the completion if the handler succeeds.
     ///
@@ -117,13 +117,18 @@ impl Context {
     pub async fn emit_now(&self, event: Envelope) -> Result<(), EmitError> {
         let (done, answer) = oneshot::channel();
         self.messages.send(Message::Emit { key: self.key.clone(), event, done }).await.map_err(|_| EmitError::Closed)?;
-        answer.await.map_err(|_| EmitError::Closed)?
+        match answer.await {
+            Ok(Ok(())) => Ok(()),
+            // Refused, or dropped with the connection it was waiting for.
+            _ if self.messages.is_closed() => Err(EmitError::Closed),
+            _ => Err(EmitError::Disconnected),
+        }
     }
 
     /// Registers `event` through the worker's producer (another lineage, not
-    /// a follow-up). While it waits for a paused channel the run is marked:
-    /// a run held past its limit by flow control is released as not the
-    /// event's fault (B23).
+    /// a follow-up). While it waits for buffer room or a connected server the
+    /// run is marked: a run held past its limit by that wait is released as
+    /// not the event's fault (B23).
     pub async fn send(&self, event: Envelope) -> Result<Sent, ProducerError> {
         let Some(producer) = &self.producer else { return Err(ProducerError::Closed) };
         producer.send_marked(event, &self.blocked).await

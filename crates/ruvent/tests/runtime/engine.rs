@@ -7,7 +7,7 @@ use std::time::Duration;
 /// Production, work and observation, each through the contract, do what they say.
 #[tokio::test]
 async fn the_operations_work_through_the_in_process_client() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (producer, _) = producer(&engine).await;
     let (worker, mut assignments) = worker(&engine).await;
     let (observer, mut watched) = observer(&engine).await;
@@ -48,7 +48,7 @@ async fn the_operations_work_through_the_in_process_client() {
 /// registration needed (2.4).
 #[tokio::test(start_paused = true)]
 async fn a_lease_end_wakes_the_engine_without_any_registration() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (producer, _) = producer(&engine).await;
     let (worker, mut assignments) = worker(&engine).await;
     let worker_join = worker.join(WORKER, Some(ch("work")), Vec::new(), Duration::from_secs(1), false).await.unwrap();
@@ -71,7 +71,7 @@ async fn a_lease_end_wakes_the_engine_without_any_registration() {
 /// Subscribe → dispatch A → unsubscribe → dispatch B, in one batch: only A arrives.
 #[tokio::test]
 async fn subscriptions_take_effect_in_processing_order_within_a_batch() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (watching, mut out) = engine.open(Hello::observer("svc")).await.unwrap();
     let (producing, _producing_out) = engine.open(Hello::producer("svc")).await.unwrap();
     assert!(matches!(out.recv().await, Some(Outbound::Welcome(_))));
@@ -94,7 +94,7 @@ async fn subscriptions_take_effect_in_processing_order_within_a_batch() {
 /// The subscription marker reaches the inbox before the subscribe call returns.
 #[tokio::test]
 async fn the_subscription_marker_precedes_the_answer() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (client, mut inbox) = observer(&engine).await;
     client.subscribe(ch("feed"), None).await.unwrap();
     assert_eq!(inbox.try_recv_marker(), Some(Incoming::Subscribed(ch("feed"))));
@@ -104,7 +104,7 @@ async fn the_subscription_marker_precedes_the_answer() {
 /// registration naming anything else is refused (plan 9.15).
 #[tokio::test]
 async fn a_channel_that_is_not_a_uuidv7_is_refused_everywhere() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (observer, _) = observer(&engine).await;
     let (worker, _) = worker(&engine).await;
     let (producer, mut produced) = producer(&engine).await;
@@ -144,7 +144,7 @@ impl MarkerProbe for ruvent::Inbox {
 /// After a shutdown every call fails as closed and `stopped` reports success.
 #[tokio::test]
 async fn after_shutdown_calls_fail_as_closed() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (client, _) = observer(&engine).await;
     engine.shutdown().await.unwrap();
     assert_eq!(client.stats().await, Err(Refusal::Closed));
@@ -155,7 +155,7 @@ async fn after_shutdown_calls_fail_as_closed() {
 /// writing gives them back at once, failure count unchanged (2.4, M8-2).
 #[tokio::test]
 async fn a_closing_connection_gives_back_unwritten_assignments_at_once() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (producer, _) = producer(&engine).await;
     let (session, mut out) = engine.open(Hello::worker("svc")).await.unwrap();
     assert!(matches!(out.recv().await, Some(Outbound::Welcome(_))));
@@ -179,7 +179,7 @@ async fn a_closing_connection_gives_back_unwritten_assignments_at_once() {
 /// so nobody keeps cutting anybody off (M8-7).
 #[tokio::test]
 async fn a_second_instance_under_one_producer_id_supersedes_the_first_and_both_are_told() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let hello = Hello::producer("svc");
     let (_first, mut first_inbox) = connect(&engine, hello.clone(), 64).await.unwrap();
     let other = Hello { nonce: EventId::new_v7().0, ..hello.clone() };
@@ -209,7 +209,7 @@ async fn grants_are_methods_and_a_subscription_hands_over_every_type() {
     let mut grants = Grants::new();
     grants.insert("all".into(), Grant::all());
     grants.insert("narrow".into(), Grant { methods: vec![Method::RegisterDispatch, Method::Subscribe] });
-    let engine = Engine::volatile(EngineConfig { grants: Some(grants), ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig { grants: Some(grants), ..EngineConfig::default() }).await;
     let (producer, _) = connect(&engine, Hello::producer("all"), 64).await.unwrap();
     let (narrow, mut narrow_inbox) = connect(&engine, Hello::producer("narrow"), 64).await.unwrap();
     let (watcher, mut watched) = connect(&engine, Hello::observer("narrow"), 64).await.unwrap();
@@ -232,10 +232,10 @@ async fn grants_are_methods_and_a_subscription_hands_over_every_type() {
 /// move the counters that name them, and nothing is reset between readings.
 #[tokio::test]
 async fn the_ledger_profile_counts_only_when_asked() {
-    let quiet = Engine::volatile(EngineConfig::default()).await;
+    let quiet = Engine::start(EngineConfig::default()).await;
     assert!(quiet.ledger_profile().is_none(), "off by default");
 
-    let engine = Engine::volatile(EngineConfig { profile: true, ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig { profile: true, ..EngineConfig::default() }).await;
     let profile = engine.ledger_profile().expect("on");
     let before = profile.read();
     let (producer, _) = producer(&engine).await;

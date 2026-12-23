@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn a_retransmitted_sequence_is_dropped_and_a_gap_closes_the_connection() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let event = work("work").with_id(id(1));
     h.call(P, Call::Register { seq: Some(1), event: event.clone() });
     h.call(P, Call::Register { seq: Some(1), event: work("work").with_id(id(2)) });
@@ -17,46 +17,23 @@ fn a_retransmitted_sequence_is_dropped_and_a_gap_closes_the_connection() {
     assert_eq!(h.waiting("work"), 1, "nothing after the gap is applied");
 }
 
-/// A claimable registration is acknowledged after its batch is on disk, a
-/// dispatch event at the end of the ledger batch; cumulatively (2.3, B2).
-/// With a journal every claimable event is journaled: no type is volatile.
+/// One `Committed` per ledger batch, up to the last call applied in it,
+/// whatever the batch held (2.3).
 #[test]
-fn committed_waits_for_the_disk_for_claimable_work_and_not_for_dispatch() {
-    let mut h = H::durable(false).cast();
-    let light = h.produce(P, Envelope::dispatch(ch("feed"), 10, Bytes::new()));
-    assert_eq!(committed(&light, P), [1], "a dispatch event commits when applied");
-    let durable = h.produce(P, work("work").with_id(id(2)));
-    assert!(committed(&durable, P).is_empty(), "a claimable one waits for its batch");
-    assert!(h.records.iter().any(|record| matches!(record, Record::Register { event, .. } if event.id == id(2))), "it is journaled");
-    let after = h.produce(P, Envelope::dispatch(ch("feed"), 10, Bytes::new()));
-    assert!(committed(&after, P).is_empty(), "cumulative: a dispatch behind a claimable one waits too");
-    let landed = h.land();
-    assert_eq!(committed(&landed, P), [3], "the landing confirms everything up to the last applied");
-    let dispatched = h.produce(P, Envelope::dispatch(ch("feed"), 10, Bytes::new()));
-    assert_eq!(committed(&dispatched, P), [4]);
-}
-
-/// Past N confirmable operations a `Committed` goes out even while later
-/// work still waits for the disk; below N it waits for the next trigger (S2).
-#[test]
-fn committed_goes_out_once_every_n_while_later_work_still_waits() {
-    for (every, expected) in [(4, vec![5]), (8, Vec::new())] {
-        let mut h = H::with(EngineConfig { ack_every: every, ..config() }, true).cast();
-        for byte in 1..=5 {
-            h.produce(P, work("work").with_id(id(byte)));
+fn a_batch_is_acknowledged_once_up_to_its_last_applied_call() {
+    let mut h = H::new().cast();
+    assert_eq!(committed(&h.produce(P, work("work").with_id(id(1))), P), [1]);
+    let batch = h.step(|state| {
+        for (seq, event) in [(2, work("work")), (3, Envelope::dispatch(ch("feed"), 10, Bytes::new())), (4, work("work"))] {
+            state.call(P, Call::Register { seq: Some(seq), event });
         }
-        let first = h.launch();
-        h.produce(P, work("work").with_id(id(6)));
-        let landed = h.land_through(first);
-        assert_eq!(committed(&landed, P), expected, "N = {every}");
-        let rest = h.land();
-        assert_eq!(committed(&rest, P), [6], "nothing waits any more: the last one goes out");
-    }
+    });
+    assert_eq!(committed(&batch, P), [4]);
 }
 
 #[test]
-fn a_volatile_broadcast_producer_can_turn_acknowledgements_off() {
-    let mut h = H::volatile();
+fn a_broadcast_producer_can_turn_acknowledgements_off() {
+    let mut h = H::new();
     h.open(P, Hello { acks: false, ..hello(Role::Produce, 1) });
     let effects = h.produce(P, Envelope::dispatch(ch("feed"), 10, Bytes::new()));
     assert!(committed(&effects, P).is_empty());
@@ -66,7 +43,7 @@ fn a_volatile_broadcast_producer_can_turn_acknowledgements_off() {
 /// instance under the same id pushes the first out with a reason (2.3).
 #[test]
 fn the_same_process_reconnecting_replaces_quietly_and_another_instance_supersedes() {
-    let mut h = H::volatile();
+    let mut h = H::new();
     h.open(10, hello(Role::Produce, 1));
     let again = h.open(11, hello(Role::Produce, 1));
     assert!(closed(&again, 10), "the old connection is closed");
@@ -78,22 +55,46 @@ fn the_same_process_reconnecting_replaces_quietly_and_another_instance_supersede
     assert!(matches!(sent(&other, 12).as_slice(), [Outbound::Welcome(welcome)] if welcome.superseded));
 }
 
-/// `resume` is the last applied sequence, sent once it is committed (2.3).
+/// `resume` is the last applied sequence (2.3).
 #[test]
-fn welcome_resumes_at_the_last_applied_sequence_after_it_is_committed() {
-    let mut h = H::durable(false).cast();
+fn welcome_resumes_at_the_last_applied_sequence() {
+    let mut h = H::new().cast();
     h.produce(P, work("work").with_id(id(1)));
     h.produce(P, work("work").with_id(id(2)));
     h.close(P, &[]);
     let reopened = h.open(P, hello(Role::Produce, 1));
-    let welcome = reopened.sends.iter().find(|send| send.session == P).expect("welcome");
-    assert_eq!(welcome.gate, Some(h.carrying), "held until the producer's last batch is on disk");
-    assert!(matches!(&welcome.message, Some(Outbound::Welcome(welcome)) if welcome.resume == 2));
+    assert!(matches!(sent(&reopened, P).as_slice(), [Outbound::Welcome(welcome)] if welcome.resume == 2));
+}
+
+/// A producer that stayed away longer than its linger is a new one: the
+/// table holds what is connected or expected back, not everyone ever seen (B4).
+#[test]
+fn a_producer_entry_goes_when_its_linger_runs_out() {
+    let mut h = H::new().cast();
+    h.produce(P, work("work"));
+    h.close(P, &[]);
+    let brief = Hello { linger_ms: Some(50), ..hello(Role::Produce, 9) };
+    h.open(20, brief.clone());
+    h.call(20, Call::Register { seq: Some(1), event: work("work") });
+    h.close(20, &[]);
+    let held = h.s.producers.entries.len();
+    let resume = |effects: &Effects, session| match sent(effects, session).as_slice() {
+        [Outbound::Welcome(welcome)] => welcome.resume,
+        other => panic!("expected a welcome, got {other:?}"),
+    };
+    h.advance(49);
+    assert_eq!(resume(&h.open(21, brief.clone()), 21), 1, "back in time");
+    h.close(21, &[]);
+    h.advance(50);
+    h.open(22, hello(Role::Produce, 10));
+    assert_eq!(h.s.producers.entries.len(), held, "the expired entry made way for the new one");
+    assert_eq!(resume(&h.open(23, brief), 23), 0, "a new producer");
+    assert_eq!(resume(&h.open(P, hello(Role::Produce, 1)), P), 1, "the default linger still runs");
 }
 
 #[test]
 fn a_duplicate_id_with_the_same_content_is_dropped_and_other_content_is_a_conflict_told_once() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.produce(P, work("work").with_id(id(1)));
     let same = h.produce(P, work("work").with_id(id(1)));
     assert!(faults(&same, P).is_empty());
@@ -113,7 +114,7 @@ fn a_duplicate_id_with_the_same_content_is_dropped_and_other_content_is_a_confli
 fn malformed_requests_invalid_ids_and_forbidden_kinds_are_faults() {
     let mut grants = Grants::new();
     grants.insert("svc".into(), Grant { methods: vec![crate::engine::config::Method::RegisterClaimable] });
-    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() }, false);
+    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() });
     h.open(P, hello(Role::Produce, 1));
     let cases: Vec<(Envelope, FaultKind)> = vec![
         (Envelope { failures: 1, ..work("pub.x") }, FaultKind::Malformed),
@@ -133,7 +134,7 @@ fn malformed_requests_invalid_ids_and_forbidden_kinds_are_faults() {
 /// Type 0 is the server's own: no producer registers it, even with every grant.
 #[test]
 fn registering_the_servers_own_type_is_malformed() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let effects = h.produce(P, Envelope::dispatch(ch("feed"), crate::envelope::SERVER_TYPE, Bytes::new()));
     assert_eq!(faults(&effects, P), [FaultKind::Malformed]);
 }
@@ -145,7 +146,7 @@ fn a_producer_that_may_register_nothing_is_refused_before_welcome() {
     let mut grants = Grants::new();
     grants.insert("svc".into(), Grant { methods: vec![crate::engine::config::Method::Subscribe] });
     grants.insert("writer".into(), Grant { methods: vec![crate::engine::config::Method::RegisterDispatch] });
-    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() }, false);
+    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() });
     let refused = h.open(P, hello(Role::Produce, 1));
     assert_eq!(sent(&refused, P), [Outbound::Bye(ByeReason::Forbidden)]);
     let accepted = h.open(P + 10, Hello { credential: "writer".into(), ..hello(Role::Produce, 2) });
@@ -154,7 +155,7 @@ fn a_producer_that_may_register_nothing_is_refused_before_welcome() {
 
 #[test]
 fn a_call_the_role_does_not_send_is_refused() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let effects = h.call(P, Call::Join { req: 5, worker: wid(P), channel: Some(ch("work")), types: Vec::new(), lease_ms: 1000, dispatch: false });
     assert_eq!(faults(&effects, P), [FaultKind::Malformed]);
     assert!(sent(&effects, P).contains(&Outbound::Refused { req: 5, reason: Refusal::Malformed }));

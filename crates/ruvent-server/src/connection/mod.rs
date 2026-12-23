@@ -1,16 +1,13 @@
 //! One TCP connection to the event server (2.2).
 //!
 //! ```text
-//! socket ─► read task: record head → body (memory, or the spool for a work
-//!           connection under pressure) → Call → Session::call
+//! socket ─► read task: record head → body → Call → Session::call
 //! engine ─► owner task: Outbound → unsent queue (Committed folded, faults
 //!           once, byte bound, stale assignments dropped) → records → vectored write ─► socket
 //! ```
 //!
 //! * `handshake`: the first record, version 1 recognised and refused.
-//! * `read`: the read task. A production connection stops reading only
-//!   while the engine says so (`Session::reading`, a connection that kept
-//!   writing to a paused root); a work connection never stops.
+//! * `read`: the read task. It stops only while the engine's inbox is full.
 //! * [`write`]: the owner. It holds the connection's unsent messages and is
 //!   the only one that encodes and writes.
 //! * `close`: every `Bye` is followed by a staged close under one deadline.
@@ -84,9 +81,6 @@ pub struct ServerOptions {
     pub close: Duration,
     /// S13: TCP keepalive on every socket.
     pub keepalive: Keepalive,
-    /// Bytes gathered before one blocking write while a follow-up's body is
-    /// streamed to disk (2.6).
-    pub spool_piece: usize,
     /// Messages encoded into one vectored write, at most.
     pub batch: usize,
     /// The feature bits `Welcome` announces.
@@ -103,7 +97,6 @@ impl Default for ServerOptions {
             unsent: 256 << 20,
             close: Duration::from_secs(5),
             keepalive: Keepalive::default(),
-            spool_piece: 256 << 10,
             batch: 1024,
             features: features::ALL,
         }
@@ -131,12 +124,9 @@ pub(crate) struct Lifeline {
 ///    `Committed`, then `Bye{draining}` and a staged close; new production
 ///    connections would be sent away;
 /// 3. every other connection is sent `Bye{draining}` after what it was
-///    already given; assignments it had not started writing go back to
-///    waiting, their failure count unchanged;
+///    already given;
 /// 4. once every connection has handed its close to the engine,
-///    `Engine::shutdown`: the stopped ledger's checkpoint. Written
-///    assignments stay claimed across the restart (M8-6): a peer slow to
-///    close cannot make them run out meanwhile;
+///    `Engine::shutdown`: what the engine still held is gone;
 /// 5. wait until every staged close finished (each bounded by the close deadline).
 ///
 /// `Err`: the listener failed, or the engine had stopped on its own.
@@ -202,7 +192,7 @@ async fn connection(stream: TcpStream, engine: Engine, credentials: Arc<Credenti
     let session = Arc::new(session);
     let (closing, closing_rx) = watch::channel(false);
     let (ended, read_end) = tokio::sync::oneshot::channel();
-    let reading = read::Reading::new(reader, decoder, session.clone(), engine.clone(), role, closing_rx, options.spool_piece);
+    let reading = read::Reading::new(reader, decoder, session.clone(), closing_rx);
     let read_task = tokio::spawn(read::run(reading, ended));
     let owner = write::Owner::new(write, encoder, engine, role, session, closing, read_end, read_task, options, lifeline.session);
     owner.run(outbound, lifeline.stopping).await;

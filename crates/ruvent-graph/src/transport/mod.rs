@@ -146,7 +146,7 @@ impl Transport {
     }
 
     /// Install a separate operator service on this type to inspect rejections.
-    /// Default graph services leave these records claimable in the journal.
+    /// Default graph services leave these records waiting on the server.
     pub fn dead_letter_type(&self) -> u16 {
         self.dead_letter_type
     }

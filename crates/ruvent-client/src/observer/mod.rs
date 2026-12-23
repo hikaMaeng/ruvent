@@ -27,10 +27,10 @@
 
 use crate::line::backoff::Reconnect;
 use crate::line::{Event, Line, Spec};
-use crate::link::Connector;
+use crate::link::{Connector, Outbox};
 use crate::servers::{Server, ServerList};
 use parking_lot::Mutex;
-use ruvent_contract::{ByeReason, Call, Channel, Envelope, Hello, Link, Outbound, Refusal, Stats};
+use ruvent_contract::{ByeReason, Call, Channel, Envelope, Hello, Outbound, Refusal, Stats};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -178,21 +178,18 @@ impl Observer {
 
 struct Live {
     epoch: u64,
-    link: Arc<dyn Link>,
+    outbox: Outbox,
     next_req: u32,
     asks: HashMap<u32, Ask>,
 }
 
 impl Live {
-    async fn ask(&mut self, make: impl FnOnce(u32) -> Call, ask: Ask) {
+    /// The answer, or the connection's end, settles `ask`.
+    fn ask(&mut self, make: impl FnOnce(u32) -> Call, ask: Ask) {
         let req = self.next_req;
         self.next_req = self.next_req.wrapping_add(1).max(1);
         self.asks.insert(req, ask);
-        if self.link.send(make(req)).await.is_err() {
-            if let Some(ask) = self.asks.remove(&req) {
-                fail(ask);
-            }
-        }
+        self.outbox.send(make(req));
     }
 }
 
@@ -212,7 +209,7 @@ fn fail(ask: Ask) {
 }
 
 struct ObserveLine {
-    _line: Line,
+    line: Line,
     live: Option<Live>,
 }
 
@@ -237,7 +234,7 @@ impl Actor {
         loop {
             if listed {
                 let wanted = list.borrow_and_update().clone();
-                self.follow_list(&wanted, &events).await;
+                self.follow_list(&wanted, &events);
                 listed = false;
             }
             tokio::select! {
@@ -251,14 +248,14 @@ impl Actor {
                     }
                 }
                 command = commands.recv() => match command {
-                    Some(command) => self.command(command).await,
+                    Some(command) => self.command(command),
                     None => return,
                 },
             }
         }
     }
 
-    async fn follow_list(&mut self, wanted: &BTreeSet<Server>, events: &mpsc::Sender<Event>) {
+    fn follow_list(&mut self, wanted: &BTreeSet<Server>, events: &mpsc::Sender<Event>) {
         let gone: Vec<Server> = self.lines.keys().filter(|server| !wanted.contains(*server)).cloned().collect();
         for server in gone {
             if let Some(line) = self.lines.remove(&server) {
@@ -272,7 +269,7 @@ impl Actor {
                 continue;
             }
             let spec = Spec { server: server.clone(), hello: self.hello.clone(), connector: self.connector.clone(), reconnect: self.config.reconnect };
-            self.lines.insert(server.clone(), ObserveLine { _line: Line::spawn(spec, events.clone()), live: None });
+            self.lines.insert(server.clone(), ObserveLine { line: Line::spawn(spec, events.clone()), live: None });
         }
     }
 
@@ -283,9 +280,13 @@ impl Actor {
                 let channels: Vec<Channel> = self.channels.iter().copied().collect();
                 let ticket = self.tickets;
                 let Some(line) = self.lines.get_mut(&server) else { return true };
-                let mut live = Live { epoch, link, next_req: 1, asks: HashMap::new() };
+                let reconnect = line.line.reconnect.clone();
+                let outbox = Outbox::new(link, move || {
+                    reconnect.send_replace(epoch);
+                });
+                let mut live = Live { epoch, outbox, next_req: 1, asks: HashMap::new() };
                 for channel in channels {
-                    live.ask(|req| Call::Subscribe { req, channel, after: None }, Ask::Subscribe { collect: None, ticket }).await;
+                    live.ask(|req| Call::Subscribe { req, channel, after: None }, Ask::Subscribe { collect: None, ticket });
                 }
                 line.live = Some(live);
                 self.out.send(Observed::Up { server, restarted }).await.is_ok()
@@ -358,7 +359,7 @@ impl Actor {
         }
     }
 
-    async fn command(&mut self, command: Command) {
+    fn command(&mut self, command: Command) {
         match command {
             Command::Subscribe(channel, done) => {
                 self.tickets += 1;
@@ -367,7 +368,7 @@ impl Actor {
                 let collect = Collect::new(self.lines.values().filter(|line| line.live.is_some()).count(), done);
                 for line in self.lines.values_mut() {
                     if let Some(live) = line.live.as_mut() {
-                        live.ask(|req| Call::Subscribe { req, channel, after: None }, Ask::Subscribe { collect: Some(collect.clone()), ticket }).await;
+                        live.ask(|req| Call::Subscribe { req, channel, after: None }, Ask::Subscribe { collect: Some(collect.clone()), ticket });
                     }
                 }
             }
@@ -376,18 +377,18 @@ impl Actor {
                 let collect = Collect::new(self.lines.values().filter(|line| line.live.is_some()).count(), done);
                 for line in self.lines.values_mut() {
                     if let Some(live) = line.live.as_mut() {
-                        live.ask(|req| Call::Unsubscribe { req, channel }, Ask::Unsubscribe(Some(collect.clone()))).await;
+                        live.ask(|req| Call::Unsubscribe { req, channel }, Ask::Unsubscribe(Some(collect.clone())));
                     }
                 }
             }
             Command::Stats(server, done) => match self.lines.get_mut(&server).and_then(|line| line.live.as_mut()) {
-                Some(live) => live.ask(|req| Call::Stats { req }, Ask::Stats(done)).await,
+                Some(live) => live.ask(|req| Call::Stats { req }, Ask::Stats(done)),
                 None => {
                     let _ = done.send(Err(Refusal::Closed));
                 }
             },
             Command::Drain(server, done) => match self.lines.get_mut(&server).and_then(|line| line.live.as_mut()) {
-                Some(live) => live.ask(|req| Call::Drain { req }, Ask::Drain(done)).await,
+                Some(live) => live.ask(|req| Call::Drain { req }, Ask::Drain(done)),
                 None => {
                     let _ = done.send(Err(Refusal::Closed));
                 }

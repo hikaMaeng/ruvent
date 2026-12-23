@@ -65,7 +65,7 @@ fn check(state: &State) -> Result<(), TestCaseError> {
     let mut bytes = 0u64;
     let mut joins: HashMap<JoinId, (u32, u64)> = HashMap::new();
     for (index, slot) in state.slots.iter() {
-        bytes += state.usage(slot).memory;
+        bytes += state.usage(slot);
         match &slot.place {
             Place::Waiting => waiting += 1,
             Place::Delayed { .. } => {}
@@ -93,9 +93,8 @@ fn check(state: &State) -> Result<(), TestCaseError> {
 
 proptest! {
     #[test]
-    fn random_operations_keep_the_ledgers_bookkeeping_consistent(steps in proptest::collection::vec(step(), 1..120), strict in any::<bool>()) {
-        let config = if strict { super::strict() } else { super::config() };
-        let mut h = H::with(config, true).cast();
+    fn random_operations_keep_the_ledgers_bookkeeping_consistent(steps in proptest::collection::vec(step(), 1..120)) {
+        let mut h = H::new().cast();
         let workers = [W1, W2];
         for worker in workers {
             join_all(&mut h, worker);
@@ -152,8 +151,7 @@ proptest! {
                     join_all(&mut h, session);
                 }
                 Step::Advance(by) => {
-                    h.now += by;
-                    h.land();
+                    h.advance(by);
                 }
             }
             check(&h.s)?;

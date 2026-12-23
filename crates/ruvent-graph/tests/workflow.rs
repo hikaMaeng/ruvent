@@ -302,7 +302,7 @@ async fn ledger_delays_input_expiry_without_holding_a_worker_slot() {
     use ruvent_server::{serve, Credentials, ServerOptions};
     use tokio::sync::oneshot;
 
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (shutdown, stopped) = oneshot::channel();

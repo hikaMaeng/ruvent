@@ -1,8 +1,8 @@
 //! `ruvent-server <config.json>` — the event server.
 //!
 //! Exits with status 0 after Ctrl-C and a clean shutdown, and with a failure
-//! status when the configuration is wrong or the engine stopped on its own
-//! (a journal write failed).
+//! status when the configuration is wrong or the engine or the listener
+//! stopped on its own.
 
 // A command-line program reports its failure on the terminal.
 #![allow(clippy::print_stderr)]

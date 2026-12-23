@@ -2,22 +2,21 @@
 
 use super::lanes::LaneKey;
 use super::slots::Index;
-use super::State;
+use super::{Granted, State};
 use crate::engine::config::Method;
 use crate::engine::ops::{ByeReason, IdleLane, Outbound, Refusal, Role, SessionId, Stats, TypeStat};
 use crate::envelope::{Channel, Envelope, WorkKey};
-use crate::names::Name;
 use std::collections::HashMap;
 
 impl State {
     /// `Subscribe`: from now on, the channel's notices and dispatch events;
     /// and one page of what waits there, in work-key order, after `after`.
-    pub(super) fn subscribe(&mut self, session: SessionId, credential: &Name, req: u32, channel: Channel, after: Option<WorkKey>) {
+    pub(super) fn subscribe(&mut self, session: SessionId, granted: Granted, req: u32, channel: Channel, after: Option<WorkKey>) {
         if !channel.is_valid() {
-            return self.send(session, Outbound::Refused { req, reason: Refusal::Malformed }, None);
+            return self.send(session, Outbound::Refused { req, reason: Refusal::Malformed });
         }
-        if !self.allowed(credential, Method::Subscribe) {
-            return self.send(session, Outbound::Refused { req, reason: Refusal::Forbidden }, None);
+        if !granted.allows(Method::Subscribe) {
+            return self.send(session, Outbound::Refused { req, reason: Refusal::Forbidden });
         }
         if let Some(open) = self.sessions.get_mut(&session) {
             if open.channels.insert(channel) {
@@ -25,11 +24,10 @@ impl State {
             }
         }
         let (backlog, more) = self.backlog(&channel, after);
-        self.send(session, Outbound::Subscribed { req, channel, backlog, more }, None);
+        self.send(session, Outbound::Subscribed { req, channel, backlog, more });
     }
 
-    /// Waiting events of the channel after `after`, one page. Under Strict,
-    /// nothing whose registration is not on disk (2.7).
+    /// Waiting events of the channel after `after`, one page.
     fn backlog(&self, channel: &Channel, after: Option<WorkKey>) -> (Vec<Envelope>, bool) {
         let page = self.config.backlog_page.max(1);
         let start = match after {
@@ -38,8 +36,7 @@ impl State {
         };
         let mut found: Vec<(WorkKey, Index)> = Vec::new();
         for queue in self.routing.queues().filter(|(key, _)| key.0 == *channel).map(|(_, queue)| queue) {
-            let visible = queue.range((start, std::ops::Bound::Unbounded)).take(page + 1).take_while(|(_, index)| self.slots.get(**index).is_some_and(|slot| self.visible(slot)));
-            found.extend(visible.map(|(key, index)| (*key, *index)));
+            found.extend(queue.range((start, std::ops::Bound::Unbounded)).take(page + 1).map(|(key, index)| (*key, *index)));
         }
         found.sort_unstable();
         let more = found.len() > page;
@@ -47,18 +44,13 @@ impl State {
         (found.into_iter().filter_map(|(_, index)| self.slots.get(index).map(|slot| slot.envelope().notice())).collect(), more)
     }
 
-    /// Whether the credential holds the operator grant.
-    fn operator(&self, credential: &Name) -> bool {
-        self.allowed(credential, Method::Operate)
-    }
-
     /// `Stats`: values copied when asked (2.8, B24).
-    pub(super) fn stats(&mut self, session: SessionId, credential: &Name, req: u32) {
-        if !self.operator(credential) {
-            return self.send(session, Outbound::Refused { req, reason: Refusal::Forbidden }, None);
+    pub(super) fn stats(&mut self, session: SessionId, granted: Granted, req: u32) {
+        if !granted.allows(Method::Operate) {
+            return self.send(session, Outbound::Refused { req, reason: Refusal::Forbidden });
         }
         let stats = self.snapshot_stats();
-        self.send(session, Outbound::StatsReply { req, stats: Box::new(stats) }, None);
+        self.send(session, Outbound::StatsReply { req, stats: Box::new(stats) });
     }
 
     pub(super) fn snapshot_stats(&self) -> Stats {
@@ -74,7 +66,7 @@ impl State {
         for (key, queue) in self.routing.queues() {
             let oldest = queue.values().next().map_or(0, age);
             add(key, queue.len() as u64, oldest);
-            if !queue.is_empty() && self.routing.candidates(key).is_empty() {
+            if !queue.is_empty() && self.routing.takers(key) == 0 {
                 idle_lanes.push(IdleLane { channel: key.0, event_type: key.1, waiting: queue.len() as u64 });
             }
         }
@@ -83,10 +75,6 @@ impl State {
             memory_budget: self.memory_budget(),
             memory_limit: self.memory_limit,
             depth_target: self.config.memory.depth_target,
-            disk_used: self.disk_used(),
-            disk_budget: self.disk_budget().unwrap_or(0),
-            disk_limit: self.config.storage.disk_capacity.unwrap_or(0),
-            segments: self.book.segments.values().filter(|segment| segment.known).count() as u64,
             draining: self.draining,
             counters: self.counters.clone(),
             ..Stats::default()
@@ -112,27 +100,19 @@ impl State {
         stats
     }
 
-    /// Memory and disk now, for the connection owners (2.6).
+    /// Memory now (2.6).
     pub fn pressure(&self) -> crate::engine::ops::Pressure {
-        crate::engine::ops::Pressure {
-            memory_used: self.memory_used(),
-            memory_budget: self.memory_budget(),
-            memory_limit: self.memory_limit,
-            memory_high: self.high_watermark(),
-            disk_used: self.disk_used(),
-            disk_budget: self.disk_budget(),
-            disk_limit: self.config.storage.disk_capacity,
-        }
+        crate::engine::ops::Pressure { memory_used: self.memory_used(), memory_budget: self.memory_budget(), memory_limit: self.memory_limit }
     }
 
     /// `Drain`: new production connections are sent away; every open one gets
-    /// its final `Committed` once what it sent is on disk, then `Bye{draining}`
+    /// its final `Committed` for what it sent, then `Bye{draining}`
     /// (2.8, B22). Work and observation connections carry on.
-    pub(super) fn drain(&mut self, session: SessionId, credential: &Name, req: u32) {
-        if !self.operator(credential) {
-            return self.send(session, Outbound::Refused { req, reason: Refusal::Forbidden }, None);
+    pub(super) fn drain(&mut self, session: SessionId, granted: Granted, req: u32) {
+        if !granted.allows(Method::Operate) {
+            return self.send(session, Outbound::Refused { req, reason: Refusal::Forbidden });
         }
-        self.send(session, Outbound::Draining { req }, None);
+        self.send(session, Outbound::Draining { req });
         self.start_drain();
     }
 
@@ -145,11 +125,10 @@ impl State {
             self.sessions.iter().filter(|(_, open)| open.role == Role::Produce).map(|(id, open)| (*id, open.producer, open.acks)).collect();
         for (target, producer, acks) in producing {
             if let Some(entry) = producer.and_then(|id| self.producers.entries.get_mut(&id)) {
-                let gate = entry.last_wait();
                 let seq = entry.applied;
                 entry.acked = seq;
                 if acks {
-                    self.send(target, Outbound::Committed { seq }, gate);
+                    self.send(target, Outbound::Committed { seq });
                 }
             }
             self.close_session(target, Some(ByeReason::Draining));

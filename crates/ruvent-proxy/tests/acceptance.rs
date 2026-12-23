@@ -38,7 +38,7 @@ impl EventServer {
 }
 
 async fn event_server() -> EventServer {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let credentials = Arc::new(Credentials::new([("proxy".to_owned(), "proxy-token".to_owned())]));

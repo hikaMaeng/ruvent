@@ -1,4 +1,4 @@
-//! The envelope's byte layout. One body codec, used by the wire and the journal.
+//! The envelope's byte layout. One body codec, used by the wire and the snapshot files.
 //!
 //! Fixed-width numbers are little-endian; `id`, the channel and the worker
 //! are 16 octets. The work key's arrival and `not_before` are unsigned
@@ -36,7 +36,7 @@ pub const HEAD: usize = 38;
 /// | `Notice` | head, work key | `not_before`, worker |
 /// | `Assigned` | head, work key, `not_before`, worker (required), payload | dispatch |
 /// | `Delivery` | head, payload | failures ≠ 0, claimable, `not_before`, worker |
-/// | `Journal` | head, work key, `not_before`, payload | dispatch, worker (a claim is its own record) |
+/// | `Stored` | head, work key, `not_before`, payload | dispatch, worker (a claim is its own record) |
 ///
 /// Every layout refuses the reserved bits, and `not_before` and the claim
 /// mark on a dispatch event.
@@ -50,13 +50,13 @@ pub enum Layout {
     Assigned,
     /// A dispatch event handed to a subscriber.
     Delivery,
-    /// The body of a journal registration.
-    Journal,
+    /// The body of a claimable event in a snapshot file.
+    Stored,
 }
 
 impl Layout {
     pub fn has_key(self) -> bool {
-        matches!(self, Layout::Notice | Layout::Assigned | Layout::Journal)
+        matches!(self, Layout::Notice | Layout::Assigned | Layout::Stored)
     }
 
     pub fn has_payload(self) -> bool {
@@ -71,7 +71,7 @@ impl Layout {
     fn written(self) -> u16 {
         match self {
             Layout::Notice | Layout::Delivery => KIND,
-            Layout::Request | Layout::Journal => KIND | NOT_BEFORE,
+            Layout::Request | Layout::Stored => KIND | NOT_BEFORE,
             Layout::Assigned => KIND | NOT_BEFORE | WORKER,
         }
     }
@@ -92,7 +92,7 @@ impl Layout {
         }
         match self {
             Layout::Delivery if !dispatch => Err(Malformed::Forbidden("claimable")),
-            Layout::Assigned | Layout::Journal if dispatch => Err(Malformed::Forbidden("dispatch")),
+            Layout::Assigned | Layout::Stored if dispatch => Err(Malformed::Forbidden("dispatch")),
             Layout::Assigned if flags & WORKER == 0 => Err(Malformed::Missing("worker")),
             _ => Ok(()),
         }

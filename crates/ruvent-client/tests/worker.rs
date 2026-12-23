@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_killed_worker_is_reassigned_within_the_reconnect_grace() {
     let grace = Duration::from_millis(300);
-    let engine = Engine::volatile(EngineConfig { reconnect_grace: grace, ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig { reconnect_grace: grace, ..EngineConfig::default() }).await;
     let server = TcpServer::start(&engine).await;
     let list = Servers::new([&server.address]);
     let started = Arc::new(Notify::new());
@@ -61,7 +61,7 @@ async fn a_killed_worker_is_reassigned_within_the_reconnect_grace() {
 /// A worker cannot discover jobs from a peer that did not negotiate pull.
 #[tokio::test]
 async fn an_unnegotiated_pull_feature_refuses_the_worker_before_it_claims() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     preload(&engine, ch("jobs"), 1, 1).await;
     let options = ruvent_client::remote::Options { features: ruvent_protocol::features::ALL & !ruvent_protocol::features::WORK_PULL, ..Default::default() };
@@ -106,7 +106,7 @@ impl ruvent_client::link::Connector for PairedPages {
 
 #[tokio::test]
 async fn competing_tcp_workers_run_the_winning_claim_once_and_the_loser_can_take_the_next_job() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     let list = Servers::new([&server.address]);
     let first = preload(&engine, ch("jobs"), 1, 1).await[0];

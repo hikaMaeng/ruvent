@@ -31,7 +31,7 @@
 #![allow(clippy::print_stdout)]
 
 use ruvent::envelope::codec::{self, Layout};
-use ruvent::{connect, Bytes, Channel, Durability, Engine, EngineConfig, Envelope, EventId, Hello, Incoming, LedgerTimes, Methods, SegmentLog, WorkKey};
+use ruvent::{connect, Bytes, Channel, Engine, EngineConfig, Envelope, EventId, Hello, Incoming, LedgerTimes, Methods, WorkKey};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,16 +153,14 @@ fn ledger(label: &str, times: &LedgerTimes) {
     let ms = |ns: u64| ns as f64 / 1e6;
     let share = |ns: u64| if busy == 0 { 0.0 } else { 100.0 * ns as f64 / busy as f64 };
     println!(
-        "ledger mode={label} busy={:.1}% busy_ms={:.1} idle_ms={:.1} | of busy: state={:.1}% take={:.1}% route={:.1}% landed={:.1}% due={:.1}% other={:.1}% upkeep={:.1}% | wakes={} batches={} ops={} ops/batch={:.1} batch_max={} sends={} flights={}",
+        "ledger mode={label} busy={:.1}% busy_ms={:.1} idle_ms={:.1} | of busy: state={:.1}% take={:.1}% route={:.1}% due={:.1}% upkeep={:.1}% | wakes={} batches={} ops={} ops/batch={:.1} batch_max={} sends={}",
         if total == 0 { 0.0 } else { 100.0 * busy as f64 / total as f64 },
         ms(busy),
         ms(times.idle_ns),
         share(times.state_ns),
         share(times.take_ns),
         share(times.route_ns),
-        share(times.landed_ns),
         share(times.due_ns),
-        share(times.other_ns),
         share(times.upkeep_ns),
         times.wakes,
         times.batches,
@@ -170,7 +168,6 @@ fn ledger(label: &str, times: &LedgerTimes) {
         if times.batches == 0 { 0.0 } else { times.ops as f64 / times.batches as f64 },
         times.batch_max,
         times.sends,
-        times.flights,
     );
 }
 
@@ -200,19 +197,16 @@ fn encode_cost(event: &Envelope, layout: Layout) -> (usize, f64) {
 
 #[tokio::main]
 async fn main() {
-    let directory = std::env::temp_dir().join(format!("ruvent-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).expect("scratch");
     let threads = std::thread::available_parallelism().map_or(0, usize::from);
 
     println!("workers={WORKERS} payload=16B runtime_threads={threads}");
-    let volatile = Engine::volatile(EngineConfig::default()).await;
+    let volatile = Engine::start(EngineConfig::default()).await;
     let (done, took) = lifecycles(&volatile, WORKERS, 200_000).await;
     println!("mode=volatile cycles={done} seconds={:.3} cycles/s={:.0}", took.as_secs_f64(), done as f64 / took.as_secs_f64());
     volatile.shutdown().await.expect("shutdown");
 
     for workers in [WORKERS, 4 * WORKERS] {
-        let engine = Engine::volatile(profiled(EngineConfig::default())).await;
+        let engine = Engine::start(profiled(EngineConfig::default())).await;
         let before = start_reading(&engine);
         let (done, took) = lifecycles(&engine, workers, 200_000).await;
         let label = format!("volatile+profile workers={workers}");
@@ -221,27 +215,10 @@ async fn main() {
         engine.shutdown().await.expect("shutdown");
     }
 
-    for (name, durability, total) in [("file-scheduled", Durability::Scheduled, 200_000), ("file-strict", Durability::Strict, 20_000)] {
-        for profile in [false, true] {
-            let path = directory.join(format!("{name}-{profile}"));
-            let (journal, recovered) = SegmentLog::open(path).expect("journal");
-            let config = EngineConfig { durability, profile, ..EngineConfig::default() };
-            let engine = Engine::start(config, journal, recovered).await.expect("start");
-            let before = engine.ledger_profile().map(|profile| profile.read());
-            let (done, took) = lifecycles(&engine, WORKERS, total).await;
-            let label = if profile { format!("{name}+profile") } else { name.to_owned() };
-            println!("mode={label} cycles={done} seconds={:.3} cycles/s={:.0}", took.as_secs_f64(), done as f64 / took.as_secs_f64());
-            if let Some(before) = before {
-                ledger(&label, &since(&engine, &before));
-            }
-            engine.shutdown().await.expect("shutdown");
-        }
-    }
-
     for (producers, workers) in [(4, 16), (16, 64)] {
         for profile in [false, true] {
             let shape = Fanout { producers, workers, window: 64, subscribers: 20, messages: 20_000 };
-            let engine = Engine::volatile(EngineConfig { profile, ..EngineConfig::default() }).await;
+            let engine = Engine::start(EngineConfig { profile, ..EngineConfig::default() }).await;
             let before = engine.ledger_profile().map(|profile| profile.read());
             let (delivered, took) = fanout(&engine, &shape).await;
             let label = format!("fanout{} producers={producers} workers={workers}", if profile { "+profile" } else { "" });
@@ -267,7 +244,7 @@ async fn main() {
     let waiting = Envelope { key: Some(key), ..Envelope::claimable(Channel::new(), 1, payload.clone()).with_id(EventId::new_v7()) };
     let claimed = Envelope { failures: 1, worker: Some([7; 16]), ..waiting.clone() };
     for (label, event, layout) in
-        [("dispatch/delivery", &dispatch, Layout::Delivery), ("waiting/journal", &waiting, Layout::Journal), ("assigned", &claimed, Layout::Assigned), ("notice", &waiting, Layout::Notice)]
+        [("dispatch/delivery", &dispatch, Layout::Delivery), ("waiting/stored", &waiting, Layout::Stored), ("assigned", &claimed, Layout::Assigned), ("notice", &waiting, Layout::Notice)]
     {
         let (bytes, nanos) = encode_cost(event, layout);
         println!("envelope={label} bytes={bytes} encode_ns={nanos:.1}");
@@ -277,5 +254,4 @@ async fn main() {
         std::hint::black_box(EventId::new_v7());
     }
     println!("uuidv7 ns={:.1}", started.elapsed().as_nanos() as f64 / 1_000_000.0);
-    let _ = std::fs::remove_dir_all(&directory);
 }

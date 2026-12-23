@@ -2,49 +2,35 @@
 //! moves between lane and wheel (2.4). The server counts failures and never
 //! acts on the count: what to do after so many is the worker's (requirement 6).
 
+use super::hash::FastMap;
 use super::lanes::ClaimEnd;
 use super::slots::{Index, Place, Slot};
-use super::wheel::Due;
-use super::State;
+use super::wheel::{Due, Entry};
+use super::{Granted, State};
 use crate::engine::config::Method;
 use crate::engine::ops::{FaultKind, Outbound, SessionId};
 use crate::envelope::{Digest, Envelope, EventId, Kind, WorkerId};
-use crate::journal::{Location, Record, Spooled};
-use crate::names::Name;
-use std::collections::HashMap;
 
 impl State {
     /// `Complete`: everything is checked before anything changes. Either the
     /// event goes and every follow-up is registered in the same step, or
-    /// nothing happens. `spooled` gives the follow-ups whose payload the
-    /// connection received to disk (2.6), by position.
-    pub(super) fn complete(&mut self, session: SessionId, credential: &Name, id: EventId, worker: WorkerId, follow_ups: Vec<Envelope>, spooled: Vec<(u32, Spooled)>) {
+    /// nothing happens.
+    pub(super) fn complete(&mut self, session: SessionId, granted: Granted, id: EventId, worker: WorkerId, follow_ups: Vec<Envelope>) {
         let Some(index) = self.attempt_for(session, id, worker) else { return };
-        if !self.allowed(credential, Method::Complete) {
+        if !granted.allows(Method::Complete) {
             return self.fault(session, FaultKind::Forbidden, "the credential may not complete");
         }
         if follow_ups.len() > self.config.max_follow_ups {
             return self.fault(session, FaultKind::Malformed, "more follow-ups than one completion may register");
         }
-        let mut streamed: HashMap<usize, Location> = HashMap::with_capacity(spooled.len());
-        for (position, body) in &spooled {
-            let position = *position as usize;
-            if position >= follow_ups.len() || follow_ups[position].kind != Kind::Claimable || !follow_ups[position].payload.is_empty() || streamed.insert(position, body.at).is_some() {
-                return self.fault(session, FaultKind::Malformed, "a streamed body names no claimable follow-up without a payload");
-            }
-        }
-        let mut admitted = Vec::with_capacity(follow_ups.len());
-        for (position, follow_up) in follow_ups.into_iter().enumerate() {
-            let Some(follow_up) = self.admit(session, credential, follow_up) else { return };
-            admitted.push((follow_up, streamed.get(&position).copied()));
-        }
         // A follow-up whose id is active, or repeats a sibling's, is dropped
         // when the content is the same and refuses the completion when not (2.3).
-        let mut chosen: HashMap<EventId, Digest> = HashMap::new();
-        let mut kept = Vec::with_capacity(admitted.len());
-        for (follow_up, body) in admitted {
+        let mut chosen: FastMap<EventId, Digest> = FastMap::default();
+        let mut kept = Vec::with_capacity(follow_ups.len());
+        for follow_up in follow_ups {
+            let Some(follow_up) = self.admit(session, granted, follow_up) else { return };
             if follow_up.kind == Kind::Claimable && !follow_up.id.is_nil() {
-                let digest = body.map_or_else(|| Digest::of(&follow_up.payload), |at| at.digest());
+                let digest = Digest::of(&follow_up.payload);
                 // The parent leaves in this step, so its own id is free for a follow-up.
                 if let Some(active) = self.slots.by_id(&follow_up.id).filter(|active| *active != index) {
                     if self.slots.get(active).is_some_and(|slot| slot.digest() == digest) {
@@ -58,36 +44,26 @@ impl State {
                     None => {}
                 }
             }
-            kept.push((follow_up, body));
+            kept.push(follow_up);
         }
 
-        let before = self.effects.records.len();
-        let Some(parent) = self.remove_event(index) else { return };
-        if parent.fixed.durable {
-            self.record(Record::Remove(parent.fixed.key));
+        if self.remove_event(index).is_none() {
+            return;
         }
-        let mut dispatches = Vec::new();
-        for (follow_up, body) in kept {
+        for follow_up in kept {
             match follow_up.kind {
-                Kind::Claimable => {
-                    self.enqueue(follow_up, body);
-                }
-                Kind::Dispatch => dispatches.push(follow_up),
+                Kind::Claimable => self.enqueue(follow_up),
+                Kind::Dispatch => self.deliver(follow_up),
             }
-        }
-        // Dispatch follow-ups are seen only once the completion is (Strict).
-        let gate = (self.strict && self.effects.records.len() > before).then_some(self.carrying);
-        for event in dispatches {
-            self.deliver(event, gate);
         }
     }
 
     /// `Release`: the worker uuid leaves the event, which waits again (after
     /// `delay_ms`); with `failed`, a failure report, its failure count rises
     /// first. Another worker may then claim it.
-    pub(super) fn give_back(&mut self, session: SessionId, credential: &Name, id: EventId, worker: WorkerId, delay_ms: u64, failed: bool) {
+    pub(super) fn give_back(&mut self, session: SessionId, granted: Granted, id: EventId, worker: WorkerId, delay_ms: u64, failed: bool) {
         let Some(index) = self.attempt_for(session, id, worker) else { return };
-        if !self.allowed(credential, Method::Complete) {
+        if !granted.allows(Method::Complete) {
             return self.fault(session, FaultKind::Forbidden, "the credential may not release");
         }
         if !self.end_attempt(index, ClaimEnd::Released) {
@@ -97,33 +73,21 @@ impl State {
         if failed {
             slot.failures = slot.failures.saturating_add(1);
         }
-        let (key, failures, durable) = (slot.fixed.key, slot.failures, slot.fixed.durable);
-        let visible_at = (delay_ms > 0).then(|| self.now.saturating_add(delay_ms));
-        if let Some(until) = visible_at {
-            slot.place = Place::Delayed { until };
-            let generation = self.slots.generation(index);
-            self.wheel.wake_at(until, index, generation, Due::Visible);
+        if delay_ms == 0 {
+            return self.wait(index);
         }
-        if durable {
-            self.record_for(index, Record::Release { key, failures, visible_at });
-        }
-        if visible_at.is_none() {
-            self.wait(index);
-        }
+        let until = self.now.saturating_add(delay_ms);
+        slot.place = Place::Delayed { until };
+        let generation = self.slots.generation(index);
+        self.wheel.wake_at(until, index, generation, Due::Visible);
     }
 
     /// A closed connection's assignment that was never fully written goes back
     /// at once, its failure count unchanged (2.4).
     pub(super) fn release_unwritten(&mut self, index: Index) {
-        if !self.end_attempt(index, ClaimEnd::Released) {
-            return;
+        if self.end_attempt(index, ClaimEnd::Released) {
+            self.wait(index);
         }
-        let Some(slot) = self.slots.get(index) else { return };
-        let (key, failures, durable) = (slot.fixed.key, slot.failures, slot.fixed.durable);
-        if durable {
-            self.record_for(index, Record::Release { key, failures, visible_at: None });
-        }
-        self.wait(index);
     }
 
     /// The lease ran out: the event waits again in its place, one failure
@@ -135,10 +99,6 @@ impl State {
         self.counters.reclaimed += 1;
         let Some(slot) = self.slots.get_mut(index) else { return };
         slot.failures = slot.failures.saturating_add(1);
-        let (key, failures, durable) = (slot.fixed.key, slot.failures, slot.fixed.durable);
-        if durable {
-            self.record_for(index, Record::Reclaim { key, failures });
-        }
         self.wait(index);
     }
 
@@ -153,13 +113,11 @@ impl State {
         true
     }
 
-    /// Takes an event out of whatever holds it — lane, wheel, attempt —
-    /// leaving it in the arena with no place.
-    fn take_out(&mut self, index: Index) {
-        let Some(slot) = self.slots.get(index) else { return };
-        let (place, lane, key) = (slot.place.clone(), slot.lane(), slot.fixed.key);
-        match place {
-            Place::Waiting => self.routing.remove_waiting(&lane, &key),
+    /// Takes an event out of the ledger wherever it is: lane, wheel, attempt.
+    pub(super) fn remove_event(&mut self, index: Index) -> Option<Slot> {
+        let slot = self.slots.remove(index)?;
+        match &slot.place {
+            Place::Waiting => self.routing.remove_waiting(&slot.lane(), &slot.fixed.key),
             Place::Delayed { .. } => {}
             Place::Claimed(attempt) => {
                 if let Some(id) = attempt.join {
@@ -167,39 +125,38 @@ impl State {
                 }
             }
         }
-    }
-
-    /// Takes an event out of the ledger wherever it is. Records nothing.
-    pub(super) fn remove_event(&mut self, index: Index) -> Option<Slot> {
-        self.take_out(index);
-        let slot = self.slots.remove(index)?;
-        let usage = self.usage(&slot);
-        self.account_remove(usage);
-        self.free_payload(slot.at, slot.fixed.durable);
+        self.slot_bytes = self.slot_bytes.saturating_sub(self.usage(&slot));
         Some(slot)
     }
 
     /// Puts the event in its lane: waiting, announced, offered.
     pub(super) fn wait(&mut self, index: Index) {
-        let Some(slot) = self.slots.get(index) else { return };
-        let (lane, key, channel) = (slot.lane(), slot.fixed.key, slot.channel);
-        let notice = slot.envelope().notice();
-        if let Some(slot) = self.slots.get_mut(index) {
-            slot.place = Place::Waiting;
+        let Some(slot) = self.slots.get_mut(index) else { return };
+        slot.place = Place::Waiting;
+        let (lane, key) = (slot.lane(), slot.fixed.key);
+        if self.subscribers.any(&lane.0) {
+            let notice = slot.envelope().notice();
+            for session in self.subscribers.of(&lane.0, std::iter::empty()) {
+                self.send(session, Outbound::Notice(notice.clone()));
+            }
         }
         self.routing.enqueue(&lane, key, index);
-        let gate = self.gate_for(index);
-        for session in self.subscribers.of(&channel, std::iter::empty()) {
-            self.send(session, Outbound::Notice(notice.clone()), gate);
+        self.to_offer.push(lane);
+    }
+
+    /// Drops the wheel's stale entries once they are the majority.
+    pub(super) fn sweep_wheel(&mut self) {
+        if !self.wheel.crowded(self.slots.len()) {
+            return;
         }
-        match gate {
-            Some(commit) => {
-                if self.awaiting.back() != Some(&(commit, lane)) {
-                    self.awaiting.push_back((commit, lane));
-                }
-            }
-            None => self.to_offer.push(lane),
-        }
+        let slots = &self.slots;
+        self.wheel.sweep(|entry: &Entry| {
+            slots.current(entry.index, entry.generation).is_some_and(|slot| match (&slot.place, entry.due) {
+                (Place::Claimed(attempt), Due::Lease) => attempt.until == entry.at,
+                (Place::Delayed { until }, Due::Visible) => *until == entry.at,
+                _ => false,
+            })
+        });
     }
 
     /// Leases that ran out and delays that are over.

@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use ruvent::{Channel, Engine, EngineConfig, Envelope, EventId, Hello, Methods, SegmentLog, Stats};
+use ruvent::{Channel, Engine, EngineConfig, Envelope, EventId, Hello, Methods, Stats};
 #[cfg(feature = "local")]
 use ruvent_client::link::Local;
 use ruvent_client::link::Tcp;
@@ -13,8 +13,6 @@ use ruvent_client::servers::Servers;
 use ruvent_server::{serve, Credentials, ServerOptions};
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -63,18 +61,6 @@ pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(WAIT, future).await.unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
-pub fn scratch(name: &str) -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let directory = std::env::temp_dir().join(format!("ruvent-client-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&directory);
-    directory
-}
-
-pub async fn durable(path: &PathBuf, config: EngineConfig) -> Engine {
-    let (journal, recovered) = SegmentLog::open(path).unwrap();
-    Engine::start(config, journal, recovered).await.unwrap()
-}
-
 /// Engines in this process under names `s0`, `s1`, …, and the list naming them.
 #[cfg(feature = "local")]
 pub async fn locals(count: usize, config: EngineConfig) -> (Arc<Local>, Servers, Vec<Engine>) {
@@ -82,7 +68,7 @@ pub async fn locals(count: usize, config: EngineConfig) -> (Arc<Local>, Servers,
     let mut engines = Vec::new();
     let mut names = Vec::new();
     for index in 0..count {
-        let engine = Engine::volatile(config.clone()).await;
+        let engine = Engine::start(config.clone()).await;
         local.insert(format!("s{index}"), engine.clone());
         engines.push(engine);
         names.push(format!("s{index}"));

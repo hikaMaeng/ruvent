@@ -136,16 +136,6 @@ impl<R: AsyncRead + Unpin> RecordReader<R> {
         Ok(body.freeze())
     }
 
-    /// The next piece of a body being streamed elsewhere (to disk): at most
-    /// `max` bytes, at least one. The caller counts what is left.
-    pub async fn chunk(&mut self, max: usize) -> io::Result<Bytes> {
-        if self.buf.is_empty() {
-            self.fill(1, false).await?;
-        }
-        let take = self.buf.len().min(max.max(1));
-        Ok(self.buf.split_to(take).freeze())
-    }
-
     /// Reads and drops everything until the stream ends: the last step of a
     /// staged close, so the peer's unread bytes never turn the close into a
     /// reset that would erase the `Bye` it has not read yet (2.2).

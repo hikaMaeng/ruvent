@@ -33,17 +33,17 @@ impl State {
                 return;
             }
             let lanes = self.routing.lanes_of(id);
-            let mut best: Option<(WorkKey, Index, LaneKey)> = None;
+            let mut best: Option<(WorkKey, Index)> = None;
             for lane in lanes {
                 if let Some((key, index, len)) = self.head(&lane) {
                     let fits = self.routing.fits(id, len);
-                    if fits && best.as_ref().is_none_or(|(best, _, _)| key < *best) {
-                        best = Some((key, index, lane));
+                    if fits && best.as_ref().is_none_or(|(best, _)| key < *best) {
+                        best = Some((key, index));
                     }
                 }
             }
-            let Some((_, index, lane)) = best else { return };
-            self.push_assignment(id, &lane, index);
+            let Some((_, index)) = best else { return };
+            self.push_assignment(id, index);
         }
     }
 
@@ -55,7 +55,7 @@ impl State {
             let Some(member) = self.routing.pick(lane, len) else {
                 return true;
             };
-            self.push_assignment(&member, lane, index);
+            self.push_assignment(&member, index);
         }
     }
 
@@ -67,38 +67,25 @@ impl State {
         for lane in self.routing.lanes_of(id) {
             if self.head(&lane).is_some() {
                 self.routing.signal(id);
-                self.send(id.0, Outbound::Pending { join: id.1 }, None);
+                self.send(id.0, Outbound::Pending { join: id.1 });
                 return;
             }
         }
     }
 
-    /// The first event of the lane that may be assigned now: its head, or,
-    /// under Strict, nothing while the head's registration is not on disk —
-    /// the rest of the lane is newer (2.7).
+    /// The first event of the lane.
     fn head(&self, key: &LaneKey) -> Option<(WorkKey, Index, u64)> {
         let (&work_key, &index) = self.routing.queue(key)?.first_key_value()?;
-        let slot = self.slots.get(index)?;
-        if !self.visible(slot) {
-            return None;
-        }
-        Some((work_key, index, slot.len()))
+        Some((work_key, index, self.slots.get(index)?.len()))
     }
 
     /// Hands the event to the join: one step for assignment, claim and delivery.
-    fn push_assignment(&mut self, id: &JoinId, lane: &LaneKey, index: Index) {
+    fn push_assignment(&mut self, id: &JoinId, index: Index) {
         let Some((lease_ms, worker)) = self.routing.lease(id) else { return };
         let until = self.now.saturating_add(lease_ms);
         let attempt = Attempt { lease_ms, until, worker, join: Some(*id) };
-        if self.start(index, attempt).is_none() {
-            return;
-        }
+        let Some(event) = self.start(index, attempt) else { return };
         let more = self.routing.more_after_assignment(id);
-        if let Some((event, cold)) = self.slots.get(index).map(|slot| (slot.envelope(), slot.cold())) {
-            self.send_event(id.0, Outbound::Assign(Assignment { event, lease_ms, until, more }), None, index);
-            if cold {
-                self.read_ahead(lane);
-            }
-        }
+        self.send(id.0, Outbound::Assign(Assignment { event, lease_ms, until, more }));
     }
 }

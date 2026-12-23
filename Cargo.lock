@@ -969,7 +969,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "crc32fast",
- "parking_lot",
  "proptest",
  "ruvent-contract",
  "tokio",

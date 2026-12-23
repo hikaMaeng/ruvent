@@ -1,4 +1,4 @@
-//! The socket link: one connection to an event server over TCP and wire v6.
+//! The socket link: one connection to an event server over TCP and wire v7.
 //!
 //! This is the transport only. [`connect`] says `Hello` with the role the
 //! given [`ruvent_contract::Hello`] names, waits for `Welcome` (or the `Bye` that came
@@ -34,8 +34,9 @@ use ruvent_protocol::{features, validate, Body, Decoder, Encoder, Message, Proto
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedReadHalf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -58,11 +59,24 @@ pub struct Options {
     pub features: u64,
     /// S13.
     pub keepalive: Keepalive,
+    /// How long dialling and the handshake may take together. Keepalive finds
+    /// a dead peer; this finds one that accepted and says nothing.
+    pub handshake: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { inbox: 65_536, max_body: MAX_BODY, inline: INLINE, direct: DIRECT, queue: 4096, batch: 1024, features: features::ALL, keepalive: Keepalive::default() }
+        Options {
+            inbox: 65_536,
+            max_body: MAX_BODY,
+            inline: INLINE,
+            direct: DIRECT,
+            queue: 4096,
+            batch: 1024,
+            features: features::ALL,
+            keepalive: Keepalive::default(),
+            handshake: Duration::from_secs(10),
+        }
     }
 }
 
@@ -174,9 +188,18 @@ pub async fn open(address: &str, token: &str, hello: Hello, options: Options) ->
     Ok(Connected { client, inbox, welcome: raw.welcome, features: raw.features })
 }
 
-/// Connects like [`open`] and hands over the raw connection: the SDK's
-/// lines number their own calls and read the server's messages as they are.
-pub async fn open_raw(address: &str, token: &str, hello: Hello, options: Options) -> io::Result<RawConnection> {
+/// The two halves of a connection the server welcomed.
+struct Welcomed {
+    write: OwnedWriteHalf,
+    encoder: Encoder,
+    reader: RecordReader<OwnedReadHalf>,
+    decoder: Decoder,
+    welcome: Welcome,
+    features: u64,
+}
+
+/// Dials, says `hello` and reads the answer.
+async fn handshake(address: &str, token: &str, hello: Hello, options: &Options) -> io::Result<Welcomed> {
     let stream = TcpStream::connect(address).await?;
     socket::tune(&stream, &options.keepalive)?;
     let (read, mut write) = stream.into_split();
@@ -192,6 +215,15 @@ pub async fn open_raw(address: &str, token: &str, hello: Hello, options: Options
         Some(other) => return Err(ProtocolError::Handshake(format!("expected a welcome, got {other:?}")).into()),
         None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection during the handshake")),
     };
+    Ok(Welcomed { write, encoder, reader, decoder, welcome, features })
+}
+
+/// Connects like [`open`] and hands over the raw connection: the SDK's
+/// lines number their own calls and read the server's messages as they are.
+pub async fn open_raw(address: &str, token: &str, hello: Hello, options: Options) -> io::Result<RawConnection> {
+    let welcomed = tokio::time::timeout(options.handshake, handshake(address, token, hello, &options)).await;
+    let Welcomed { mut write, mut encoder, mut reader, mut decoder, welcome, features } =
+        welcomed.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "the server did not answer the handshake in time")))?;
 
     let features = features & options.features;
     encoder = encoder.with_features(features);

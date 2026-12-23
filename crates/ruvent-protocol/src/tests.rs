@@ -131,12 +131,8 @@ fn stats() -> Stats {
         memory_limit: 3 << 30,
         depth_capacity: 100,
         depth_target: 1000,
-        disk_used: 5,
-        disk_budget: 6,
-        disk_limit: 7,
-        segments: 3,
         draining: true,
-        counters: Counters { retransmits: 1, duplicates: 2, stale: 3, reclaimed: 4, faults: 5, released: 6, read_ahead: 7, relocated: 8, segments_removed: 9, checkpoints: 10 },
+        counters: Counters { retransmits: 1, duplicates: 2, stale: 3, reclaimed: 4, faults: 5, overloaded: 6 },
         types: vec![TypeStat { event_type: 17, waiting: 9, oldest_ms: 300 }, TypeStat { event_type: u16::MAX, waiting: 1, oldest_ms: 0 }],
         idle_lanes: vec![IdleLane { channel: ch("orders"), event_type: 38, waiting: 4 }],
     }
@@ -428,27 +424,6 @@ fn a_completion_is_handed_over_only_when_its_last_follow_up_arrived() {
     // hello, complete, follow-up, follow-up
     assert_eq!(handed.iter().filter(|done| **done).count(), 2, "the hello and the completion: {handed:?}");
     assert!(!decoder.gathering());
-}
-
-#[test]
-fn a_streamed_follow_up_checks_its_length_and_position() {
-    let inline = Envelope::claimable(ch("inline"), 1, Bytes::from_static(b"first"));
-    let streamed = Envelope::claimable(ch("streamed"), 2, Bytes::from_static(b"second"));
-    let call = Call::Complete { seq: 1, id: id(1), worker: WORKER, follow_ups: vec![inline.clone(), streamed.clone()] };
-    let mut records = split(&encode(&[hello(Role::Work), Message::Call(call)]).unwrap());
-    let (last, body) = records.pop().unwrap();
-    let ready = || {
-        let mut decoder = Decoder::new(Side::Server);
-        for (raw, body) in &records {
-            decoder.decode(raw, Body::Bytes(body.clone())).unwrap();
-        }
-        decoder
-    };
-    assert_eq!(ready().decode_streamed_follow_up(&last, 0), Err(ProtocolError::Malformed(Malformed::Short)));
-    let (position, message) = ready().decode_streamed_follow_up(&last, body.len() as u32).unwrap();
-    assert_eq!(position, 1);
-    let Some(Message::Call(Call::Complete { follow_ups, .. })) = message else { panic!("expected a completed call") };
-    assert_eq!(follow_ups, [inline, Envelope { payload: Bytes::new(), ..streamed }]);
 }
 
 #[test]

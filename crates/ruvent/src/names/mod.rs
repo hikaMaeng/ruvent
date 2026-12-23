@@ -3,7 +3,7 @@
 //! Channels are ids and types are numbers; the names left are the
 //! credential and the delegate. Inside the server an event holds them as a
 //! shared [`Name`] handle, not as a number. A handle keeps its text alive for as long
-//! as anything holds it — a queue entry, a send buffer, the journal writer —
+//! as anything holds it — a queue entry, a send buffer —
 //! so a name can never change meaning under a reader that is still behind.
 //!
 //! [`Names`] is the server's dictionary. Only the engine task changes it.

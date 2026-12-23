@@ -13,10 +13,11 @@ Rust로 만든 이벤트 서버와 워커 SDK. 처리할 작업은 워커 한 �
 | --- | --- | --- |
 | 전달 | 착수에 성공한 워커 한 곳 | 발송 시점의 채널 구독 연결 |
 | 처리 후 | 완료가 적용되면 큐에서 제거 | 전달 처리 후 폐기 |
-| 장애가 났을 때 | 저널을 쓴 서버는 디스크에 확정한 상태를 복구. 상황에 따라 같은 작업을 재실행 | 연결이 끊긴 동안의 발송은 유실 |
+| 서버가 재시작하면 | 대기와 착수 기록이 모두 사라짐. 다시 보낼지는 앱의 기록으로 판단 | 연결이 끊긴 동안의 발송은 유실 |
 | 용도 | API 호출, 계산, 다음 단계 작업 | 스트리밍 조각, 결과, 알림 |
 
-서버 한 대에는 장부 하나가 있다. 장부는 착수 상태와 실패 횟수를 관리하고, 워커는 재시도 횟수와 실패 처리 방식을 정한다.
+서버 한 대에는 장부 하나가 메모리에 있다. 디스크에 기록하지 않으므로 서버가 내려가면 맡고 있던 작업을 잊는다. 잃으면 안 되는 작업의 기록과 중복 방지는 프록시와 워커가 맡는다.
+ 장부는 착수 상태와 실패 횟수를 관리하고, 워커는 재시도 횟수와 실패 처리 방식을 정한다.
 HTTP나 WebSocket으로 요청을 받는 앱은 프록시에 인증, 요청 기한, 응답 규칙을 둔다.
 [이벤트 수명과 앱의 책임](docs/overview.md)에서 lease 만료, 중복 실행, 결과 유실을 다룬다.
 
@@ -28,10 +29,12 @@ Rust 1.89 이상이 필요하다. 저장소 루트에서 예제 설정으로 TCP
 cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.example.json
 ```
 
-서버는 `127.0.0.1:7400`에서 ruvent 바이너리 프로토콜을 받는다. 예제는 실행 디렉터리 아래 `data/journal`과 `data/snapshots`를 쓴다.
+서버는 `127.0.0.1:7400`에서 ruvent 바이너리 프로토콜을 받는다. 예제는 운영 스냅샷을 실행 디렉터리 아래 `data/snapshots`에 쓴다.
 워커와 요청 코드를 함께 돌려 보려면 [실행 예제](docs/usage.md#첫-요청을-끝까지-실행하기)를 사용한다.
 
 ## 앱에서 릴리스 사용하기
+
+이 문서는 저널을 제거한 현재 소스를 설명한다. 마지막 릴리스인 v0.2.1에는 저널이 있고 프로토콜도 wire v6이므로 현재 소스(wire v7)의 서버나 SDK와 섞어 쓸 수 없다. [바뀐 점과 업그레이드 절차](docs/proposals/remove-journal.md)
 
 TCP로 서버에 접속하는 앱은 `Cargo.toml`의 `[dependencies]`에 클라이언트와 계약 타입을 추가한다. 다음 예제는 [v0.2.1](https://github.com/hikaMaeng/ruvent/releases/tag/v0.2.1)로 두 크레이트의 버전을 고정한다.
 
@@ -54,8 +57,8 @@ cargo install --git https://github.com/hikaMaeng/ruvent.git --tag v0.2.1 --locke
 | 첫 요청 실행, TCP 배치, 처리기와 프록시 작성 | [사용법](docs/usage.md) |
 | 요청 한도, 중복 실행, 재시도 종료, 워커 증설 | [프록시와 워커 구현 지침](docs/proxy-worker.md) |
 | 연결 역할과 메서드, 구독 확인, 커밋과 오류 | [API 계약](docs/api.md) |
-| 엔진과 크레이트의 경계, 엔벨롭과 저널 형식 | [구조](docs/architecture.md) |
-| 착수 경쟁, 본문 읽기, 파일 복구를 코드에서 따라가는 법 | [내부 동작](docs/internals.md) |
+| 엔진과 크레이트의 경계, 엔벨롭과 와이어 | [구조](docs/architecture.md) |
+| 착수 경쟁, 완료, 메모리 한도를 코드에서 따라가는 법 | [내부 동작](docs/internals.md) |
 | 단일 서버, 저장, 순서, 접근 권한의 제약 | [제약과 대가](docs/constraints.md) |
 | 확인 명령과 요구사항별 테스트 | [테스트](docs/testing.md) |
 | 설계 배경과 이전 결정 | [출발점](docs/origin.md) · [제안서](docs/proposals/) · [소개 덱](docs/intro/README.md) |
@@ -67,8 +70,8 @@ cargo install --git https://github.com/hikaMaeng/ruvent.git --tag v0.2.1 --locke
 | 크레이트 | 맡은 일 |
 | --- | --- |
 | [ruvent-contract](crates/ruvent-contract/README.md) | 엔벨롭, 엔진 호출·응답 타입과 `Methods` |
-| [ruvent](crates/ruvent/README.md) | 장부, 저널, 운영 스냅샷, 내장 연결 |
-| [ruvent-protocol](crates/ruvent-protocol/README.md) | TCP wire v6의 레코드 형식과 코덱 |
+| [ruvent](crates/ruvent/README.md) | 장부, 운영 스냅샷, 내장 연결 |
+| [ruvent-protocol](crates/ruvent-protocol/README.md) | TCP wire v7의 레코드 형식과 코덱 |
 | [ruvent-server](crates/ruvent-server/README.md) | TCP 서버, 자격 설정, 수신과 종료 |
 | [ruvent-client](crates/ruvent-client/README.md) | 생산자, 관찰자, 워커 SDK와 연결 관리 |
 | [ruvent-proxy](crates/ruvent-proxy/README.md) | 상위 구독을 여러 구성원에 나눠 주는 팬아웃 |

@@ -8,17 +8,10 @@ use std::path::Path;
 /// here is a decision, and making it means editing this table.
 ///
 /// ```text
-/// methods ──► engine ──► journal ──► envelope ──► names
-///                  └───► snapshot ──┘
+/// methods ──► engine ──► snapshot ──► envelope ──► names
 /// ```
-const LAYERS: &[(&str, &[&str])] = &[
-    ("names", &[]),
-    ("envelope", &["names"]),
-    ("journal", &["envelope", "names"]),
-    ("snapshot", &["envelope", "names"]),
-    ("engine", &["envelope", "journal", "names", "snapshot"]),
-    ("methods", &["engine", "envelope", "names"]),
-];
+const LAYERS: &[(&str, &[&str])] =
+    &[("names", &[]), ("envelope", &["names"]), ("snapshot", &["envelope", "names"]), ("engine", &["envelope", "names", "snapshot"]), ("methods", &["engine", "envelope", "names"])];
 
 fn crate_paths(code: &str) -> BTreeSet<String> {
     code.match_indices("crate::").map(|(at, _)| code[at + 7..].chars().take_while(|ch| ch.is_alphanumeric() || *ch == '_').collect()).collect()
@@ -43,37 +36,20 @@ fn modules_depend_only_downward() {
     assert!(violations.is_empty(), "layering violations:\n{}", violations.join("\n"));
 }
 
-/// Inside the two modules that grew parts: which of its own submodules each
-/// part may name (6장, "새 모듈의 자리").
+/// Inside the module that grew parts: which of its own submodules each part
+/// may name (6장, "새 모듈의 자리").
 ///
 /// ```text
-/// journal (the log):  codec ◄── bodies, checkpoint, spool ◄── recover ◄── segment
-/// engine:             config, ops ◄── state (the ledger: accounting in state/pause, state/disk, state/roots; the wheel in state/wheel)
-///                                ◄── storage (the checkpoint writer, the chores, reads, the gauge)
+/// engine:  config, ops ◄── state (the ledger; its memory in state/memory, the wheel in state/wheel)
+///          ops ◄── gauge (memory, for other tasks to read)
 /// ```
-///
-/// `segment` and `checkpoint` name each other: the container hands out its
-/// checkpoint writer, which renames into the container's directory.
-const SUBLAYERS: &[(&str, Parts)] = &[
-    (
-        "journal",
-        &[
-            ("codec", &[]),
-            ("bodies", &["codec", "segment"]),
-            ("checkpoint", &["codec", "segment"]),
-            ("spool", &["codec", "segment"]),
-            ("recover", &["checkpoint", "codec", "segment"]),
-            ("segment", &["bodies", "checkpoint", "codec", "recover", "spool"]),
-        ],
-    ),
-    ("engine", &[("config", &[]), ("ops", &[]), ("profile", &["config"]), ("state", &["config", "ops"]), ("storage", &["ops"])]),
-];
+const SUBLAYERS: &[(&str, Parts)] = &[("engine", &[("config", &[]), ("gauge", &["ops"]), ("ops", &[]), ("profile", &["config"]), ("state", &["config", "ops"])])];
 
 /// One module's parts: each part and the parts it may name.
 type Parts = &'static [(&'static str, &'static [&'static str])];
 
-/// The module path of a source file: `journal/segment/mod.rs` is
-/// `journal::segment`, `engine/state/disk.rs` is `engine::state::disk`.
+/// The module path of a source file: `engine/config/mod.rs` is
+/// `engine::config`, `engine/state/wheel.rs` is `engine::state::wheel`.
 fn module_path(path: &str) -> Vec<String> {
     let stem = path.trim_end_matches(".rs");
     let stem = stem.strip_suffix("/mod").unwrap_or(stem);
@@ -111,7 +87,7 @@ fn heads(code: &str, at: usize) -> Vec<String> {
 }
 
 #[test]
-fn the_parts_of_the_log_and_the_engine_name_only_the_parts_they_may() {
+fn the_parts_of_the_engine_name_only_the_parts_they_may() {
     let mut violations = Vec::new();
     for source in library() {
         let path = module_path(&source.path);
@@ -191,8 +167,9 @@ fn workspace_library() -> Vec<Source> {
 /// | `ruvent/snapshot/mod.rs` `time::timeout(` | a snapshot unit's age limit |
 /// | `ruvent/engine/mod.rs` `time::sleep(` | the timing wheel: one one-shot sleep to the earliest lease end or visibility time, none when the wheel is empty (2.4) |
 /// | `ruvent-client/line/mod.rs` `time::sleep(` | reconnection back-off: one wait between two attempts of a line, exponential with full jitter (S20) |
+/// | `ruvent-client/remote/mod.rs` `time::timeout(` | how long dialling and the handshake may take: a peer that accepts and says nothing |
 /// | `ruvent-client/worker/extend.rs` `time::sleep(` | the automatic extension: one one-shot sleep to the earliest `Extend` due (half a lease), none while no run is due (2.4, B7) |
-/// | `ruvent-client/worker/shutdown.rs` `time::sleep(` | the shutdown grace: armed only while shutting down (2.9 "종료") |
+/// | `ruvent-client/worker/shutdown.rs` `time::sleep(` | the shutdown grace: armed only while shutting down, again for the last calls to leave (2.9 "종료") |
 /// | `ruvent-client/worker/run.rs` `time::timeout(` | a handler's run limit: past it the run is cut off and released (B7; the lease is no longer the run limit) |
 /// | `ruvent-graph/execution.rs` `time::timeout(` | one execution adapter call, including its response |
 /// | `ruvent-server/connection/handshake.rs` `time::timeout(` | how long a new connection has to say hello |
@@ -204,6 +181,7 @@ const TIMERS: &[(&str, &str, usize)] = &[
     ("ruvent/snapshot/mod.rs", "time::timeout(", 1),
     ("ruvent/engine/mod.rs", "time::sleep(", 1),
     ("ruvent-client/line/mod.rs", "time::sleep(", 1),
+    ("ruvent-client/remote/mod.rs", "time::timeout(", 1),
     ("ruvent-client/worker/extend.rs", "time::sleep(", 1),
     ("ruvent-client/worker/shutdown.rs", "time::sleep(", 1),
     ("ruvent-client/worker/run.rs", "time::timeout(", 1),
@@ -307,22 +285,15 @@ fn the_worker_pull_path_does_not_open_windows_or_push_assignments() {
     }
 }
 
-/// One writer task owns the log; the engine hands it one job at a time. The
-/// checkpoint writer and the chores each run in one place of their own (6장,
-/// "저널 작성 지점").
+/// The server writes no file but the operational snapshot, whose collector is
+/// a task of its own: the ledger never waits on a disk. (The memory limit's
+/// default reads `/proc/meminfo`, once, before the engine starts.)
 #[test]
-fn the_journal_is_written_from_one_place() {
-    let sources = library();
-    assert_eq!(only(&sources, "journal.append("), [("engine/mod.rs", 2)], "the startup write, and the writer task");
-    assert_eq!(only(&sources, "self.flight = Some("), [("engine/mod.rs", 1)], "a flight is taken out in exactly one place");
-    assert_eq!(only(&sources, "jobs.try_send("), [("engine/mod.rs", 1)]);
-    assert_eq!(only(&sources, "mpsc::channel::<Job>(1)"), [("engine/mod.rs", 1)], "the writer never has a second job queued behind the one in flight");
-    assert_eq!(only(&sources, "encode_frame("), [("journal/codec.rs", 1), ("journal/segment/mod.rs", 2)], "log frames are encoded by the log writer alone (once more after a roll)");
-    for call in ["checkpoints.begin(", "checkpoints.write(", "checkpoints.finish("] {
-        assert_eq!(only(&sources, call), [("engine/storage/mod.rs", 1)], "the checkpoint writer runs in one place: {call}");
-    }
-    for call in ["chores.relocate(", "chores.delete("] {
-        assert_eq!(only(&sources, call), [("engine/storage/mod.rs", 1)], "the chores run in one place: {call}");
+fn only_the_snapshot_collector_touches_the_disk() {
+    for needle in ["std::fs", "tokio::fs", "File::", "OpenOptions"] {
+        for source in library().iter().filter(|source| source.path != "snapshot/mod.rs" && source.path != "engine/config/limits.rs") {
+            assert_eq!(source.count(needle), 0, "{} uses `{needle}`", source.path);
+        }
     }
 }
 
@@ -332,7 +303,7 @@ fn the_engine_state_has_one_owner() {
     assert_eq!(only(&sources, "State::new("), [("engine/mod.rs", 1)]);
     assert_eq!(only(&sources, "tokio::spawn(core.run())"), [("engine/mod.rs", 1)]);
     // No lock guards shared state in the core: the engine task owns it.
-    assert_eq!(only(&sources, "Mutex<"), [("journal/spool/mod.rs", 1)], "only the spool's reservations are shared by connection owners");
+    assert_eq!(only(&sources, "Mutex<"), [], "the ledger task owns it");
     let contract: Vec<_> = workspace_library().into_iter().filter(|file| file.path.starts_with("ruvent-contract/")).collect();
     assert_eq!(only(&contract, "Mutex<"), [("ruvent-contract/methods.rs", 2)], "pending replies and numbered calls are synchronized in the client");
 }
@@ -392,7 +363,7 @@ fn names(lines: &[&str]) -> Vec<String> {
 #[test]
 fn runtime_dependencies_are_the_declared_set() {
     let manifest = std::fs::read_to_string(crate_root().join("Cargo.toml")).unwrap();
-    assert_eq!(names(&section(&manifest, "[dependencies]")), ["async-trait", "bytes", "crc32fast", "parking_lot", "tokio", "ruvent-contract"]);
+    assert_eq!(names(&section(&manifest, "[dependencies]")), ["async-trait", "bytes", "crc32fast", "tokio", "ruvent-contract"]);
     for member in std::fs::read_dir(workspace_root().join("crates")).unwrap() {
         let manifest = std::fs::read_to_string(member.unwrap().path().join("Cargo.toml")).unwrap();
         assert_eq!(section(&manifest, "[lints]"), ["workspace = true"], "every crate takes the workspace's lint decisions");

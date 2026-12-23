@@ -10,7 +10,7 @@ fn deliveries(effects: &Effects, session: SessionId) -> usize {
 
 #[test]
 fn dispatch_reaches_exactly_the_subscribers_at_the_moment_it_is_registered() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let dispatch = |h: &mut H| h.produce(P, Envelope::dispatch(ch("feed"), 10, Bytes::new()));
     assert_eq!(deliveries(&dispatch(&mut h), O), 0, "nobody subscribed: sent to nobody, kept nowhere");
     h.call(O, Call::Subscribe { req: 1, channel: ch("feed"), after: None });
@@ -25,7 +25,7 @@ fn dispatch_reaches_exactly_the_subscribers_at_the_moment_it_is_registered() {
 /// prefixes: two channels are related only by being equal.
 #[test]
 fn a_channel_that_is_not_a_uuidv7_is_refused_everywhere() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let bad = Channel([7; 16]);
     let mut v4 = Channel([0x11; 16]);
     v4.0[6] = 0x41;
@@ -36,7 +36,7 @@ fn a_channel_that_is_not_a_uuidv7_is_refused_everywhere() {
     let registered = h.produce(P, Envelope::claimable(bad, 1, Bytes::new()));
     assert_eq!(faults(&registered, P), [FaultKind::Malformed]);
     assert_eq!(h.s.live(), 0);
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let id = h.register("work");
     let seq = h.next_seq(P);
     let deleted = h.call(P, Call::Delete { seq, id, result: v4, key: None });
@@ -46,7 +46,7 @@ fn a_channel_that_is_not_a_uuidv7_is_refused_everywhere() {
 
 #[test]
 fn a_dispatch_join_receives_the_channels_dispatch_events() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("answer.me")), types: Vec::new(), lease_ms: 5_000, dispatch: true });
     let chunk = h.call(W2, Call::Register { seq: None, event: Envelope::dispatch(ch("answer.me"), 18, Bytes::new()) });
     assert_eq!(deliveries(&chunk, W1), 1, "a stream chunk emitted on a work connection reaches the requester's work connection");
@@ -54,7 +54,7 @@ fn a_dispatch_join_receives_the_channels_dispatch_events() {
 
 #[test]
 fn the_backlog_comes_in_pages_in_work_key_order() {
-    let mut h = H::with(EngineConfig { backlog_page: 3, ..config() }, false).cast();
+    let mut h = H::with(EngineConfig { backlog_page: 3, ..config() }).cast();
     let ids: Vec<EventId> = (0..7).map(|_| h.register("work")).collect();
     let mut seen = Vec::new();
     let mut after = None;
@@ -75,7 +75,7 @@ fn the_backlog_comes_in_pages_in_work_key_order() {
 
 #[test]
 fn deleting_a_waiting_event_succeeds_once_and_a_claimed_or_missing_one_fails_with_one_notice() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(O, Call::Subscribe { req: 1, channel: ch("out"), after: None });
     let waiting = h.register("work");
     let delete = |h: &mut H, target| {
@@ -104,7 +104,7 @@ fn deleting_a_waiting_event_succeeds_once_and_a_claimed_or_missing_one_fails_wit
 
 #[test]
 fn stats_report_totals_top_types_and_idle_lanes() {
-    let mut h = H::with(EngineConfig { stats_top: 2, ..config() }, false).cast();
+    let mut h = H::with(EngineConfig { stats_top: 2, ..config() }).cast();
     for (channel, event_type, count) in [("a", 3, 3), ("b", 2, 2), ("c", 1, 1)] {
         for _ in 0..count {
             h.produce(P, Envelope::claimable(ch(channel), event_type, Bytes::from_static(b"p")));
@@ -124,7 +124,7 @@ fn stats_report_totals_top_types_and_idle_lanes() {
 fn stats_and_drain_need_the_operator_grant() {
     let mut grants = Grants::new();
     grants.insert("svc".into(), Grant { methods: vec![Method::Subscribe] });
-    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() }, false);
+    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() });
     h.open(O, hello(Role::Observe, 4));
     for call in [Call::Stats { req: 1 }, Call::Drain { req: 1 }] {
         assert_eq!(sent(&h.call(O, call), O), [Outbound::Refused { req: 1, reason: Refusal::Forbidden }]);
@@ -134,7 +134,7 @@ fn stats_and_drain_need_the_operator_grant() {
 
 #[test]
 fn replacing_one_dispatch_join_preserves_the_other_join_on_the_same_connection() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let join = |h: &mut H, req, kind, dispatch| {
         let joined = h.call(W1, Call::Join { req, worker: wid(W1), channel: Some(ch("feed")), types: vec![kind], lease_ms: 1000, dispatch });
         assert_eq!(sent(&joined, W1), [Outbound::Joined { req }]);
@@ -149,11 +149,11 @@ fn replacing_one_dispatch_join_preserves_the_other_join_on_the_same_connection()
     assert_eq!(publish(&mut h), 0);
 }
 
-/// Drain: final `Committed` after what was sent is on disk, then
+/// Drain: final `Committed` for what was applied, then
 /// `Bye{draining}`; new production connections are sent away; work goes on (2.8).
 #[test]
 fn drain_sends_new_producers_away_and_closes_open_ones_after_a_final_committed() {
-    let mut h = H::durable(false).cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     h.produce(P, work("work").with_id(id(1)));
     h.produce(P, work("work").with_id(id(2)));
@@ -162,7 +162,7 @@ fn drain_sends_new_producers_away_and_closes_open_ones_after_a_final_committed()
     let to_producer: Vec<&Outgoing> = drained.sends.iter().filter(|send| send.session == P).collect();
     assert!(matches!(
         to_producer.as_slice(),
-        [Outgoing { message: Some(Outbound::Committed { seq: 2 }), gate: Some(_), .. }, Outgoing { message: Some(Outbound::Bye(ByeReason::Draining)), .. }, Outgoing { message: None, .. }]
+        [Outgoing { message: Some(Outbound::Committed { seq: 2 }), .. }, Outgoing { message: Some(Outbound::Bye(ByeReason::Draining)), .. }, Outgoing { message: None, .. }]
     ));
     let late = h.produce(P, work("work").with_id(id(3)));
     assert!(late.sends.is_empty() && h.slot(id(3)).is_none(), "nothing after the drain is applied");

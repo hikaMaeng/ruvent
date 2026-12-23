@@ -12,7 +12,7 @@
 //! * [`producer`] — registrations: selection and cumulative acknowledgements.
 //! * [`worker`] — shared execution slots, candidate discovery, conditional claims and leases.
 //! * [`observer`] — subscriptions and dispatch events.
-//! * [`remote`] — the socket transport (wire v6).
+//! * [`remote`] — the socket transport (wire v7).
 //!
 //! There is no request–response helper. A request and its answer are a
 //! project's convention: the request's payload names the channel its answer

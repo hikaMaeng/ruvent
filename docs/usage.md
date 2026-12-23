@@ -39,7 +39,7 @@ const DONE: u16 = 101;
 
 #[tokio::main]
 async fn main() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let connector = Arc::new(Local::new());
     connector.insert("main", engine.clone());
     let servers = Servers::new(["main"]);
@@ -106,7 +106,7 @@ async fn main() {
 
 `Observed::Subscribed`를 기다리는 이유는 관찰자가 아직 연결되지 않은 상태에서도 `subscribe` 호출이 끝날 수 있기 때문이다. 연결이 선 뒤 같은 채널로 요청을 보내야 빠르게 끝난 작업의 결과도 받는다. 예제의 타임아웃은 요청 전체에 한 번 건다. 조각이 계속 들어와도 수신 기한은 늘어나지 않는다. 운영 코드에서는 종료 이벤트, 연결 단절, 기한 초과 각각을 앱의 응답으로 바꾼다.
 
-같은 프로세스에서 저널을 쓰려면 `Engine::volatile` 대신 `SegmentLog::open("data/journal")`의 두 반환값을 `Engine::start(config, journal, recovered).await`에 넘긴다. 복구된 장부에 새 내장 연결을 붙이는 절차는 같다.
+엔진을 종료하면 처리하지 못한 이벤트도 사라진다. 재시작 뒤에도 필요한 작업은 [앱이 따로 기록한다](proxy-worker.md#작업을-잃지-않으려면).
 
 ## TCP 이벤트 서버
 
@@ -116,7 +116,7 @@ async fn main() {
 cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.example.json
 ```
 
-예제는 `127.0.0.1:7400`에 바인딩하고 상대 경로 `data/journal`과 `data/snapshots`를 사용한다. 예제로 접속할 때는 위 코드의 `Local` 초기화 대신 `Arc::new(Tcp::new("workers-secret-change-me"))`를 만들고 `Servers::new(["127.0.0.1:7400"])`을 넘긴다. import 경로는 `ruvent_client::link::Tcp`다. 내장 엔진을 만들고 종료하는 줄도 뺀다. 사용하지 않는 `Engine`, `EngineConfig` import를 지우고 다시 `cargo run`을 실행한다.
+예제는 `127.0.0.1:7400`에 바인딩하고 운영 스냅샷을 상대 경로 `data/snapshots`에 쓴다. 예제로 접속할 때는 위 코드의 `Local` 초기화 대신 `Arc::new(Tcp::new("workers-secret-change-me"))`를 만들고 `Servers::new(["127.0.0.1:7400"])`을 넘긴다. import 경로는 `ruvent_client::link::Tcp`다. 내장 엔진을 만들고 종료하는 줄도 뺀다. 사용하지 않는 `Engine`, `EngineConfig` import를 지우고 다시 `cargo run`을 실행한다.
 
 설정은 JSON 파일 하나다. `listen`과 비어 있지 않은 `credentials`가 필수다. 다음 표는 배포 전에 고르는 항목이다.
 
@@ -124,16 +124,17 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 | --- | --- |
 | `listen` | 수신 주소와 포트. 요청을 받는 HTTP 포트는 앱의 프록시가 따로 열어야 함 |
 | `credentials` | 프로세스별 토큰과 메서드 목록. 예제 토큰은 배포용 값으로 교체하고 설정 파일의 읽기 권한을 제한 |
-| `journal` | 세그먼트 디렉터리. 생략하면 휘발 서버. 각 서버 프로세스에 다른 디렉터리 사용 |
-| `durability` | 기본 `scheduled`. 영속 작업의 등록과 완료 결과를 저널 쓰기 뒤에 공개하려면 `strict`를 선택. [모드별 가시성](api.md#커밋과-다른-연결에-보이는-시점) |
+| `memory.limit` | 서버가 쓸 메모리 한도(바이트). 대기 작업의 본문까지 여기에 들어감. 생략하면 물리 메모리의 절반이며 이를 읽을 수 없는 OS에서는 8 GiB. 예산을 넘으면 새 착수용 등록을 받지 않음 |
 | `connection.max_body` | TCP 본문 크기 상한. 이미 대기 중인 작업도 새 상한을 넘으면 해당 연결의 착수 대상에서 빠짐 |
-| `snapshot` | 운영용 파일을 남길 타입과 경로. 이 파일은 작업 복구에 사용하지 않음 |
+| `snapshot` | 운영용 파일을 남길 타입과 경로. 서버는 이 파일을 다시 읽지 않음 |
 
 [서버 설정 전체와 기본값](../crates/ruvent-server/README.md)
 
-새 TCP 워커는 연결할 때 서버의 `Welcome`에서 `WORK_PULL` 지원을 확인한다. 서버를 먼저 교체한 뒤 새 워커를 설치한다. 구판 서버에서 `Worker::refused()`가 `Version`을 돌려주면 서버를 교체한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
+저널이 있던 버전의 설정 파일에서 `journal`, `durability`, `storage`, `server_id`를 지운다. 남아 있으면 서버가 오류를 내고 시작하지 않는다.
 
-Ctrl-C로 서버를 내리면 새 연결의 수신을 멈추고 기존 연결을 정리한다. 장부는 종료할 때 체크포인트를 쓴다. 운영 중 대기·착수 건수는 `Stats`로 조회하고 생산 연결을 먼저 정리할 때는 `Drain`을 호출한다. 워커의 `shutdown().await`는 새 착수를 멈추고 실행 중인 작업에 종료 유예를 준 뒤 남은 작업을 반환한다. [서버 문서의 종료 절차](../crates/ruvent-server/README.md)
+새 TCP 워커는 연결할 때 서버의 `Welcome`에서 `WORK_PULL` 지원을 확인한다. 서버와 SDK의 와이어 버전이 같아야 하므로 v0.2.1에서 올릴 때는 서버, 워커, 프록시를 함께 교체한다. 버전이 다른 상대에게 `Worker::refused()`가 `Version`을 돌려주면 서버를 교체한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
+
+Ctrl-C로 서버를 내리면 새 연결의 수신을 멈추고 기존 연결을 정리한다. 이때 남아 있던 작업은 사라진다. 운영 중 대기·착수 건수는 `Stats`로 조회하고 생산 연결을 먼저 정리할 때는 `Drain`을 호출한다. 워커의 `shutdown().await`는 새 착수를 멈추고 실행 중인 작업에 종료 유예를 준 뒤 남은 작업을 반환한다. [서버 문서의 종료 절차](../crates/ruvent-server/README.md)
 
 ## 처리기 작성
 
@@ -175,6 +176,7 @@ HTTP·WebSocket 인증과 접근 권한, 요청 기한, 응답의 끝을 나타�
 | --- | --- |
 | 구독 확인이 오지 않음 | 서버 주소와 관찰 자격의 `subscribe` 권한. 서버 여러 대를 쓴다면 요청이 등록될 주소에서 확인이 왔는지 점검 |
 | 생산자의 `send`가 계속 기다림 | 서버 연결 상태와 `Producer::unacked()`. 미확인 버퍼가 가득 차면 자리가 날 때까지 대기 |
+| 확인받은 요청의 결과가 오지 않음 | `Producer::losses()`의 재시작과 과부하 횟수, `Stats`의 `counters.overloaded`와 메모리 사용량 |
 | 요청이 등록됐는데 워커가 시작하지 않음 | 처리기의 타입과 채널 조건, `Worker::refused()`, `Worker::admission()`의 후보·착수 대기·실행 건수, TCP 본문 상한 |
 | 결과가 중간에 끊기고 `Observed::Gap`이 옴 | 관찰 연결의 재접속 여부. 끊긴 구간은 다시 오지 않으므로 결과를 저장하는 앱이라면 업무 키로 조회 |
 | 실패 횟수가 계속 증가함 | lease와 처리기 실행 한도, `Retry::failed`를 반환하는 조건, 앱의 재시도 상한과 영구 실패 결과 |

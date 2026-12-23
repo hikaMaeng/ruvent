@@ -1,9 +1,10 @@
 //! Lanes and joins.
 
+use super::hash::{FastMap, FastSet};
 use super::slots::{Index, JoinId};
 use crate::engine::ops::{Refusal, SessionId};
 use crate::envelope::{Channel, WorkKey, WorkerId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// A lane's key: (channel, type). Waiting order is per lane, because workers
 /// join by type and one lane per channel would let an unsupported type at the
@@ -23,11 +24,13 @@ struct Lane {
     /// Waiting events by work key: the waiting order.
     queue: BTreeMap<WorkKey, Index>,
     /// The channel joins that take from this lane, in join order. Joins
-    /// without a channel are not stored here (`Routing::candidates` adds them),
+    /// without a channel are not stored here (`Routing::taker` adds them),
     /// so a lane only they take goes when its queue is empty and a channel per
     /// request leaves no lane behind.
     members: Vec<JoinId>,
-    /// Where the next round-robin pick starts.
+    /// Where the next round-robin pick starts, over the members and then the
+    /// joins by type ([`Routing::taker`]). It may point past the end after a
+    /// join left; a pick takes it modulo the count.
     cursor: usize,
 }
 
@@ -41,9 +44,6 @@ impl Lane {
             self.members.remove(at);
             if self.cursor > at {
                 self.cursor -= 1;
-            }
-            if self.cursor >= self.members.len() {
-                self.cursor = 0;
             }
         }
     }
@@ -81,7 +81,7 @@ struct Join {
     /// channel finds its lanes by type (`Routing::typed_lanes`).
     lanes: Vec<LaneKey>,
     /// The attempts that count against it.
-    attempts: HashSet<Index>,
+    attempts: FastSet<Index>,
 }
 
 impl Join {
@@ -117,16 +117,16 @@ impl Join {
 }
 
 /// All routing indexes and join occupancy share one mutation boundary. Slot
-/// state, journal records and outbound effects are still owned by the ledger.
+/// state and outbound effects are still owned by the ledger.
 #[derive(Default)]
 pub(super) struct Routing {
-    lanes: HashMap<LaneKey, Lane>,
-    joins: HashMap<JoinId, Join>,
-    channel_joins: HashMap<Channel, Vec<JoinId>>,
-    type_joins: HashMap<u16, Vec<JoinId>>,
-    typed_lanes: HashMap<u16, HashSet<LaneKey>>,
-    session_joins: HashMap<SessionId, Vec<u32>>,
-    dispatch: HashMap<Channel, Vec<JoinId>>,
+    lanes: FastMap<LaneKey, Lane>,
+    joins: FastMap<JoinId, Join>,
+    channel_joins: FastMap<Channel, Vec<JoinId>>,
+    type_joins: FastMap<u16, Vec<JoinId>>,
+    typed_lanes: FastMap<u16, FastSet<LaneKey>>,
+    session_joins: FastMap<SessionId, Vec<u32>>,
+    dispatch: FastMap<Channel, Vec<JoinId>>,
     next_order: u64,
     to_fill: Vec<JoinId>,
 }
@@ -296,19 +296,28 @@ impl Routing {
         }
     }
 
-    /// The joins that may take from the lane, in join order: its channel
-    /// joins, then the joins without a channel that select it.
-    pub(super) fn candidates(&self, key: &LaneKey) -> Vec<JoinId> {
-        let mut found: Vec<JoinId> = self.lanes.get(key).map(|lane| lane.members.clone()).unwrap_or_default();
-        for id in self.type_joins.get(&key.1).into_iter().flatten() {
-            if self.joins.get(id).is_some_and(|join| join.selects(key)) {
-                found.push(*id);
-            }
-        }
-        found
+    /// How many joins may take from the lane.
+    pub(super) fn takers(&self, key: &LaneKey) -> usize {
+        self.lanes.get(key).map_or(0, |lane| lane.members.len()) + self.type_joins.get(&key.1).map_or(0, Vec::len)
     }
 
-    /// The lanes the join may take from (see [`Routing::candidates`]).
+    /// The `at`th join that may take from the lane, in join order: its channel
+    /// joins, then the joins without a channel that take its type.
+    fn taker(&self, key: &LaneKey, at: usize) -> Option<JoinId> {
+        let members = self.lanes.get(key).map_or(&[][..], |lane| &lane.members);
+        members.get(at).or_else(|| self.type_joins.get(&key.1)?.get(at - members.len())).copied()
+    }
+
+    /// Marks every join that may take from the lane as told that work waits;
+    /// returns those that were not.
+    pub(super) fn signal_lane(&mut self, key: &LaneKey) -> Vec<JoinId> {
+        let members = self.lanes.get(key).into_iter().flat_map(|lane| &lane.members);
+        let typed = self.type_joins.get(&key.1).into_iter().flatten();
+        let joins = &mut self.joins;
+        members.chain(typed).filter(|id| joins.get_mut(id).is_some_and(|join| !std::mem::replace(&mut join.signalled, true))).copied().collect()
+    }
+
+    /// The lanes the join may take from (see [`Routing::taker`]).
     pub(super) fn lanes_of(&self, id: &JoinId) -> Vec<LaneKey> {
         let Some(join) = self.joins.get(id) else { return Vec::new() };
         if join.channel.is_some() {
@@ -323,15 +332,12 @@ impl Routing {
 
     /// The next member with room for `len` bytes, starting at the cursor.
     pub(super) fn pick(&mut self, lane: &LaneKey, len: u64) -> Option<JoinId> {
-        let found = self.lanes.get(lane)?;
-        let cursor = found.cursor;
-        let candidates = self.candidates(lane);
-        let count = candidates.len();
+        let cursor = self.lanes.get(lane)?.cursor;
+        let count = self.takers(lane);
         for step in 0..count {
             let at = (cursor + step) % count;
-            let member = &candidates[at];
-            if self.joins.get(member).is_some_and(|join| join.fits(len)) {
-                let member = *member;
+            let member = self.taker(lane, at)?;
+            if self.fits(&member, len) {
                 if let Some(found) = self.lanes.get_mut(lane) {
                     found.cursor = (at + 1) % count;
                 }
@@ -359,7 +365,7 @@ impl Routing {
             None => {
                 let order = self.next_order;
                 self.next_order += 1;
-                (0, 0, 0, HashSet::new(), order)
+                (0, 0, 0, FastSet::default(), order)
             }
         };
         let mut join = Join { channel, types, worker, lease_ms, count, bytes, claimed_bytes, signalled: false, order, dispatch, lanes: Vec::new(), attempts };
@@ -421,7 +427,7 @@ impl Routing {
 }
 
 /// Puts `id` into a join list at its join order.
-fn insert_ordered(list: &mut Vec<JoinId>, joins: &std::collections::HashMap<JoinId, Join>, id: JoinId, order: u64) {
+fn insert_ordered(list: &mut Vec<JoinId>, joins: &FastMap<JoinId, Join>, id: JoinId, order: u64) {
     let at = list.iter().position(|other| joins.get(other).is_some_and(|other| other.order > order)).unwrap_or(list.len());
     list.insert(at, id);
 }

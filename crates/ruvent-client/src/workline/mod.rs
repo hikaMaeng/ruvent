@@ -10,12 +10,12 @@
 
 use crate::buffer::Unacked;
 use crate::line::Line;
-use ruvent_contract::{Call, Envelope, EventId, Link, Welcome, WorkKey, WorkerId};
+use crate::link::Outbox;
+use ruvent_contract::{Call, Closed, Envelope, EventId, Link, Welcome, WorkKey, WorkerId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 /// A completion, numbered when it enters the buffer.
 #[derive(Clone)]
@@ -42,24 +42,9 @@ pub(crate) enum Request {
     Claim { service: usize, id: EventId, key: WorkKey, bytes: u64 },
 }
 
-/// The actor can issue discovery and acquisition requests to other servers
-/// while this connection's writer is backpressured. The service slots bound
-/// queued claims, and each join permits one candidate query at a time.
-struct Requests {
-    calls: mpsc::UnboundedSender<Call>,
-    writer: JoinHandle<()>,
-}
-
-impl Drop for Requests {
-    fn drop(&mut self) {
-        self.writer.abort();
-    }
-}
-
 pub(crate) struct Live {
-    requests: Requests,
+    outbox: Outbox,
     pub epoch: u64,
-    pub link: Arc<dyn Link>,
     /// Outstanding requests on this connection, keyed by the wire request number.
     pub asked: HashMap<u32, Request>,
     /// Joins in effect: service index → the join's name (its `Join`'s req), and back.
@@ -87,27 +72,17 @@ impl WorkLine {
 
     /// Welcomed: drop what the server applied, send the rest again (2.9
     /// "서버 재기동": completions kept through a restart go out under their event and worker uuid).
-    pub(crate) async fn up(&mut self, epoch: u64, link: Arc<dyn Link>, welcome: &Welcome) {
+    pub(crate) fn up(&mut self, epoch: u64, link: Arc<dyn Link>, welcome: &Welcome) {
         let _ = self.buffer.resume(welcome.resume);
-        let resend: Vec<Call> = self.buffer.iter().map(|entry| entry.item.call(entry.seq)).collect();
-        let (calls, mut queue) = mpsc::unbounded_channel();
-        let transport = link.clone();
         let reconnect = self.line.reconnect.clone();
-        let writer = tokio::spawn(async move {
-            while let Some(call) = queue.recv().await {
-                if transport.send(call).await.is_err() {
-                    reconnect.send_replace(epoch);
-                    break;
-                }
-            }
+        let outbox = Outbox::new(link, move || {
+            reconnect.send_replace(epoch);
         });
-        self.live = Some(Live { requests: Requests { calls, writer }, epoch, link: link.clone(), asked: HashMap::new(), joins: HashMap::new(), services: HashMap::new() });
-        for call in resend {
-            if link.send(call).await.is_err() {
-                return;
-            }
+        for entry in self.buffer.iter() {
+            outbox.send(entry.item.call(entry.seq));
         }
-        self.release_held().await;
+        self.live = Some(Live { outbox, epoch, asked: HashMap::new(), joins: HashMap::new(), services: HashMap::new() });
+        self.release_held();
     }
 
     pub(crate) fn down(&mut self, epoch: u64) -> bool {
@@ -123,9 +98,20 @@ impl WorkLine {
     }
 
     /// Sends a call that is not numbered, if connected.
-    pub(crate) async fn tell(&self, call: Call) {
+    pub(crate) fn tell(&self, call: Call) {
         if let Some(live) = &self.live {
-            let _ = live.link.send(call).await;
+            live.outbox.send(call);
+        }
+    }
+
+    /// [`WorkLine::tell`]; `taken` hears when the connection took the call,
+    /// so whoever waits for it is held back by a server that does not read.
+    pub(crate) fn emit(&self, call: Call, taken: oneshot::Sender<Result<(), Closed>>) {
+        match &self.live {
+            Some(live) => live.outbox.send_told(call, taken),
+            None => {
+                let _ = taken.send(Err(Closed));
+            }
         }
     }
 
@@ -143,9 +129,7 @@ impl WorkLine {
         let req = self.next_req;
         self.next_req = self.next_req.wrapping_add(1).max(1);
         live.asked.insert(req, request);
-        if live.requests.calls.send(call(req)).is_err() {
-            self.line.reconnect.send_replace(live.epoch);
-        }
+        live.outbox.send(call(req));
     }
 
     pub(crate) fn take(&mut self, req: u32, matches: impl FnOnce(&Request) -> bool) -> Option<Request> {
@@ -158,15 +142,22 @@ impl WorkLine {
     }
 
     /// At the shutdown deadline a server may already own a claim whose
-    /// confirmation is still in transit. Stop further writes before releasing it.
-    pub(crate) async fn cancel_claims(&mut self, worker: WorkerId) {
+    /// confirmation is still in transit. The release follows the claim on the
+    /// same connection, so it finds the claim made or lost, never coming.
+    pub(crate) fn cancel_claims(&mut self, worker: WorkerId) {
         let Some(live) = &mut self.live else { return };
-        live.requests.writer.abort();
-        let _ = (&mut live.requests.writer).await;
-        for request in live.asked.drain().map(|(_, request)| request) {
+        for (_, request) in live.asked.drain() {
             if let Request::Claim { id, .. } = request {
-                let _ = live.link.send(Call::Release { id, worker, delay_ms: 0, failed: false }).await;
+                live.outbox.send(Call::Release { id, worker, delay_ms: 0, failed: false });
             }
+        }
+    }
+
+    /// The last thing done with the line: resolves once the connection took
+    /// every call it was given.
+    pub(crate) async fn finish(self) {
+        if let Some(live) = self.live {
+            live.outbox.finish().await;
         }
     }
 
@@ -204,22 +195,22 @@ impl WorkLine {
     }
 
     /// Numbers and sends a completion, or holds it while the buffer is full.
-    pub(crate) async fn complete(&mut self, completion: Completion) {
+    pub(crate) fn complete(&mut self, completion: Completion) {
         if !self.held.is_empty() || self.full(&completion) {
             self.held.push_back(completion);
             return;
         }
-        self.number(completion).await;
+        self.number(completion);
     }
 
-    async fn number(&mut self, completion: Completion) {
+    fn number(&mut self, completion: Completion) {
         let bytes = completion.bytes();
         let call = {
             let seq = self.buffer.push(completion.clone(), bytes);
             completion.call(seq)
         };
         if let Some(live) = &self.live {
-            let _ = live.link.send(call).await;
+            live.outbox.send(call);
         }
     }
 
@@ -227,18 +218,18 @@ impl WorkLine {
         !self.buffer.is_empty() && self.buffer.bytes().saturating_add(completion.bytes()) > self.limit
     }
 
-    pub(crate) async fn committed(&mut self, seq: u64) {
+    pub(crate) fn committed(&mut self, seq: u64) {
         self.buffer.ack(seq);
-        self.release_held().await;
+        self.release_held();
     }
 
-    async fn release_held(&mut self) {
+    fn release_held(&mut self) {
         while let Some(next) = self.held.front() {
             if self.full(next) {
                 return;
             }
             if let Some(completion) = self.held.pop_front() {
-                self.number(completion).await;
+                self.number(completion);
             }
         }
     }
