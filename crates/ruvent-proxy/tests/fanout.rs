@@ -174,7 +174,7 @@ async fn a_subscription_made_before_the_upstream_is_up_takes_effect_when_it_is()
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!joining.is_finished(), "no server confirmed it yet");
-    let engine = ruvent::Engine::volatile(ruvent::EngineConfig::default()).await;
+    let engine = ruvent::Engine::start(ruvent::EngineConfig::default()).await;
     local.insert("s0", engine.clone());
     within("the early subscription", joining).await.unwrap().unwrap();
     tick(&engine, "room", 3).await;

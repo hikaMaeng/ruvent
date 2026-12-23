@@ -8,7 +8,7 @@
 //! ```text
 //!  fixed head, 38 bytes (every event)
 //!  ┌──── id 16 ────┬── channel 16 ──┬type 2┬flags 2┬failures 2┐
-//!  work key (claimable, when the server sends or journals it)
+//!  work key (claimable, when the server sends or stores it)
 //!  ┌── generation 4 · arrival varint ──┐
 //!  not_before varint                                  (flag bit, claimable)
 //!  worker 16                                          (flag bit: claimed, and by whom)
@@ -30,7 +30,7 @@
 //! | type | claimable work goes to the worker that joined its type (`Call::Join`) |
 //! | kind | claimable waits for a completion, dispatch is handed over and gone |
 //! | failures | the retry count: lease expiries and failed releases. The worker reads it and decides |
-//! | work key | the waiting order, and the registration's name in the journal |
+//! | work key | the waiting order, and the registration's name |
 //! | not_before | a delayed registration or release becomes visible then |
 //! | worker | the uuid of the worker that claimed it. Present: claimed; absent: not. A completion, an extension or a failure report names the event and this worker, and both must match |
 //!
@@ -53,9 +53,9 @@
 //!
 //! `not_before` is milliseconds. In a registration request (and a follow-up)
 //! it is **a duration from the moment the server applies it**. Everywhere the
-//! server holds or sends it — the ledger, the journal, an assignment — it is
-//! **an absolute value on the server's accumulated uptime clock**, which
-//! survives restarts and does not count the time the server was down.
+//! server holds or sends it — the ledger, a snapshot, an assignment — it is
+//! **an absolute value on the server's uptime clock**, which starts over
+//! with the server.
 
 pub mod codec;
 
@@ -158,9 +158,10 @@ pub type ProducerId = [u8; 16];
 
 /// What the server assigns to each registration: `(generation, arrival)`.
 ///
-/// It survives reclaims and restarts, a new registration under a reused id
-/// gets a new one, and the waiting order of a lane is its numeric order. The
-/// generation rises only when the server starts; the arrival never wraps.
+/// It survives reclaims, a new registration under a reused id gets a new one,
+/// and the waiting order of a lane is its numeric order. Keys are compared
+/// within one run of a server: a restart holds no event from before, and is
+/// told by the server id. The arrival never wraps.
 /// Field order matters: the derived ordering compares the generation first.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct WorkKey {

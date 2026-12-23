@@ -38,7 +38,7 @@ pub struct Service {
     pub(crate) lease: Duration,
     /// B7: the longest one run may take. Past it extending stops, the run is
     /// cut off and released as this event's failure (B23: unless it waited
-    /// for a paused channel).
+    /// in [`super::Context::send`]).
     pub(crate) run_limit: Duration,
     /// Candidate bytes reserved for claims and runs per server (zero is unlimited).
     pub(crate) window_bytes: u64,

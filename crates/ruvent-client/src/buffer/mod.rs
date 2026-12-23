@@ -5,8 +5,8 @@
 //! the cumulative `Committed` reaches it. After a reconnection `Welcome.resume`
 //! says what the server applied: what is at or below it is dropped, the rest
 //! is sent again under the same numbers. When the server lost this producer's
-//! record (`resume` below the first kept number − 1: a restart without a
-//! journal, an entry evicted at S15) the rest is numbered again from
+//! record (`resume` below the first kept number − 1: a restart,
+//! an entry evicted at S15) the rest is numbered again from
 //! `resume + 1`, so no gap reaches the server.
 //!
 //! | key | sequence number |

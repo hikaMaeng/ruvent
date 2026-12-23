@@ -1,9 +1,8 @@
 //! The event slots: a dense arena, an id index and slot generations.
 
+use super::hash::FastMap;
 use crate::envelope::{Channel, Digest, Envelope, EventId, Kind, WorkKey, WorkerId};
-use crate::journal::Location;
 use bytes::Bytes;
-use std::collections::HashMap;
 
 /// A slot's position in the arena. Reused after the event leaves; the slot
 /// generation tells an old reference from a new one.
@@ -22,8 +21,8 @@ pub(super) struct Attempt {
     /// The uuid of the worker that claimed it, as its claim request said.
     /// A completion, an extension or a failure report must name it.
     pub worker: WorkerId,
-    /// The join it counts against. `None` after its connection closed or a
-    /// restart, until an `Extend` moves it to a join.
+    /// The join it counts against. `None` after its connection closed, until
+    /// an `Extend` moves it to a join.
     pub join: Option<JoinId>,
 }
 
@@ -39,9 +38,7 @@ pub(super) enum Place {
     Claimed(Attempt),
 }
 
-/// What is fixed when the event is registered: everything a `Register`
-/// record restores, and nothing that changes afterwards (2.1, the immutable
-/// part a cold-queue pager would leave on disk).
+/// What is fixed when the event is registered (2.1).
 #[derive(Clone, Debug)]
 pub(super) struct Fixed {
     pub id: EventId,
@@ -49,14 +46,8 @@ pub(super) struct Fixed {
     pub event_type: u16,
     /// The visibility time it was registered with (absolute), for the envelope.
     pub not_before: Option<u64>,
-    /// Journaled: on a server with a journal.
-    pub durable: bool,
     /// Uptime when registered, for "oldest waiting" ages.
     pub registered_at: u64,
-    /// The commit number of the batch that carries its registration; `0`
-    /// when that is on disk already or nothing is written. Strict visibility
-    /// compares this (2.7).
-    pub visible_from: u64,
     /// The payload digest, for producer-chosen ids. Server-assigned ids are
     /// never offered twice, so theirs is computed only if ever needed.
     pub digest: Option<Digest>,
@@ -69,27 +60,12 @@ pub(super) struct Slot {
     pub channel: Channel,
     pub failures: u16,
     pub place: Place,
-    /// The commit number and record serial of its last change: what the fuzzy
-    /// checkpoint splits replay on (2.5). `0` before anything is written.
-    pub commit: u64,
-    pub serial: u64,
-    /// The payload in memory: the body cache (2.5). Empty while the payload
-    /// is only on disk — released under memory pressure, recovered, or
-    /// streamed (then [`Slot::cold`]).
     pub payload: Bytes,
-    /// Where the payload is on disk: set when its registration lands, when it
-    /// was streamed, and by relocation. A durable payload's only copy on disk.
-    pub at: Option<Location>,
 }
 
 impl Slot {
     pub fn digest(&self) -> Digest {
-        self.fixed.digest.or_else(|| self.at.map(|at| at.digest())).unwrap_or_else(|| Digest::of(&self.payload))
-    }
-
-    /// The payload is on disk and not in memory: it is read before it goes out.
-    pub fn cold(&self) -> bool {
-        self.at.is_some_and(|at| self.payload.len() as u64 != u64::from(at.len))
+        self.fixed.digest.unwrap_or_else(|| Digest::of(&self.payload))
     }
 
     /// The event as it goes out: head, key, failures, optional fields, payload.
@@ -112,9 +88,9 @@ impl Slot {
         (self.channel, self.fixed.event_type)
     }
 
-    /// The payload's length, wherever it is.
+    /// The payload's length.
     pub fn len(&self) -> u64 {
-        self.at.map_or(self.payload.len() as u64, |at| u64::from(at.len))
+        self.payload.len() as u64
     }
 
     pub fn attempt(&self) -> Option<&Attempt> {
@@ -136,13 +112,13 @@ struct Entry {
 /// | --- | --- |
 /// | scope | one engine |
 /// | lifetime | registration to completion or deletion |
-/// | bound | the events registered and not completed; metadata stays, payloads page out (2.5) |
+/// | bound | the memory budget (`memory`), plus the follow-ups of completions |
 /// | cleared by | the ledger, in `State::remove_event` |
 #[derive(Default)]
 pub(super) struct Slots {
     entries: Vec<Entry>,
     free: Vec<Index>,
-    ids: HashMap<EventId, Index>,
+    ids: FastMap<EventId, Index>,
 }
 
 impl Slots {
@@ -191,15 +167,6 @@ impl Slots {
         }
     }
 
-    pub fn current_mut(&mut self, index: Index, generation: u32) -> Option<&mut Slot> {
-        let entry = self.entries.get_mut(index as usize)?;
-        if entry.generation == generation {
-            entry.slot.as_mut()
-        } else {
-            None
-        }
-    }
-
     pub fn generation(&self, index: Index) -> u32 {
         self.entries.get(index as usize).map_or(0, |entry| entry.generation)
     }
@@ -214,11 +181,6 @@ impl Slots {
 
     pub fn len(&self) -> usize {
         self.ids.len()
-    }
-
-    /// One past the highest index ever used: what a scan of the arena walks.
-    pub fn extent(&self) -> usize {
-        self.entries.len()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Index, &Slot)> {

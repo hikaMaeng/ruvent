@@ -61,7 +61,7 @@ const MUTANTS: &[Gate] = &[
             "--file",
             "crates/ruvent/src/engine/mod.rs",
             "--file",
-            "crates/ruvent/src/journal/codec.rs",
+            "crates/ruvent/src/engine/state/produce.rs",
             "--timeout",
             "300",
             "--jobs",

@@ -10,7 +10,7 @@
 //! | 4 | `Superseded` | `IdConflict` | `Malformed` |
 //! | 5 | `Slow` | `FollowUpConflict` | `Closed` |
 //! | 6 | `Draining` | `SequenceGap` | `Overlap` |
-//! | 7 | `Protocol` | | |
+//! | 7 | `Protocol` | `Overloaded` | |
 
 use std::fmt;
 
@@ -57,7 +57,9 @@ pub enum ByeReason {
 
 coded!(ByeReason { Version, Token, Forbidden, Superseded, Slow, Draining, Protocol });
 
-/// A configuration, format or conflict error, told once per (connection, kind) (2.7).
+/// Why something a connection sent had no effect, told once per (connection,
+/// kind) (2.7). `Overloaded` alone may be told again: once per time the
+/// server fills up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaultKind {
     /// The credential may not do this on this channel.
@@ -72,9 +74,13 @@ pub enum FaultKind {
     FollowUpConflict,
     /// A sequence number skipped ahead.
     SequenceGap,
+    /// The server's memory budget is full: claimable registrations are not
+    /// taken until waiting work is completed. Their sequence numbers count as
+    /// applied, so nothing sends them again on its own.
+    Overloaded,
 }
 
-coded!(FaultKind { Forbidden, Malformed, InvalidId, IdConflict, FollowUpConflict, SequenceGap });
+coded!(FaultKind { Forbidden, Malformed, InvalidId, IdConflict, FollowUpConflict, SequenceGap, Overloaded });
 
 impl FaultKind {
     /// The bit of this kind in a connection's "already told" set.

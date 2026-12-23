@@ -26,7 +26,7 @@ fn job_of(channel: &str, event_type: u16, index: usize) -> Envelope {
 /// reached; once everything is acknowledged it is empty.
 #[tokio::test]
 async fn cumulative_acknowledgements_empty_the_unacknowledged_buffer_over_tcp() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     let producer = Producer::start(tcp(), &Servers::new([&server.address]), ProducerConfig::default());
     for index in 0..500 {
@@ -42,7 +42,7 @@ async fn cumulative_acknowledgements_empty_the_unacknowledged_buffer_over_tcp() 
 /// and sends the rest under the same numbers: every event once.
 #[tokio::test]
 async fn a_reconnection_resumes_after_welcome_resume_with_no_duplicates() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     let relay = Relay::start(&server.address).await;
     let producer = Producer::start(tcp(), &Servers::new([&relay.address]), ProducerConfig::default());
@@ -64,7 +64,7 @@ async fn a_reconnection_resumes_after_welcome_resume_with_no_duplicates() {
 /// on and is not pushed out again.
 #[tokio::test]
 async fn a_superseded_producer_stops_and_the_other_goes_on_without_flapping() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     let servers = Servers::new([&server.address]);
     let id = EventId::new_v7().0;
@@ -87,7 +87,7 @@ async fn a_superseded_producer_stops_and_the_other_goes_on_without_flapping() {
 /// replaces it quietly, nothing stalls, nothing is lost or doubled.
 #[tokio::test]
 async fn the_same_nonce_reconnects_three_times_through_a_one_sided_cut_without_stalling() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     let relay = Relay::start(&server.address).await;
     let producer = Producer::start(tcp(), &Servers::new([&relay.address]), ProducerConfig::default());
@@ -113,9 +113,27 @@ async fn the_same_nonce_reconnects_three_times_through_a_one_sided_cut_without_s
 /// with the reason; it does not knock again.
 #[tokio::test]
 async fn a_refused_token_ends_the_producer_with_its_reason() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = TcpServer::start(&engine).await;
     let connector: Arc<dyn Connector> = Arc::new(Tcp::new("not-a-token"));
     let producer = Producer::start(connector, &Servers::new([&server.address]), ProducerConfig::default());
     assert_eq!(within("send", producer.send(job("work", 0))).await, Err(ProducerError::Refused(ByeReason::Token)));
+}
+
+/// A peer that accepts and says nothing ends the attempt at the handshake
+/// limit; the producer moves on to the server that answers.
+#[tokio::test]
+async fn a_silent_peer_ends_the_attempt_and_does_not_hold_the_connection_open() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    let options = ruvent_client::remote::Options { handshake: Duration::from_millis(100), ..Default::default() };
+    let started = std::time::Instant::now();
+    let error = within("the attempt ends", ruvent_client::remote::connect(&address, TOKEN, ruvent::Hello::producer("x"), options)).await.err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    let (mut peer, _) = silent.accept().await.unwrap();
+    let mut said = Vec::new();
+    // The hello, then the end of the stream: the socket was given up.
+    within("the socket closes", tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut said)).await.unwrap();
+    assert!(!said.is_empty());
 }

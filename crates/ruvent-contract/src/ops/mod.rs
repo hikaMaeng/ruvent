@@ -1,6 +1,6 @@
 //! What a connection asks and what it is told, as values.
 //!
-//! The in-process client passes these values directly. On TCP, wire v6
+//! The in-process client passes these values directly. On TCP, wire v7
 //! represents a completion and its follow-ups as separate records. The
 //! protocol layer handles framing, protocol version and feature negotiation.
 //!
@@ -104,13 +104,14 @@ impl Hello {
 /// The answer to a `Hello` that was accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Welcome {
+    /// This run of the server, fresh at every start. Another id than before
+    /// means the server restarted and holds nothing from before.
     pub server_id: [u8; 16],
-    /// Rises at every server start and at no other time (2.1).
+    /// The generation of the run's work keys (2.1).
     pub generation: u32,
     /// The credential the connection runs under.
     pub credential: Name,
-    /// The producer's last applied sequence number, sent only once everything
-    /// up to it is committed (2.3). `0` for a new producer and for `Observe`.
+    /// The producer's last applied sequence number (2.3). `0` for a new producer and for `Observe`.
     pub resume: u64,
     /// This producer id was in use by another instance, which was sent
     /// `Bye{Superseded}` (2.3).

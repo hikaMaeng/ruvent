@@ -6,8 +6,8 @@
 //!   server's line, keeps it in the line's buffer and hands it to the link.
 //!   It returns once handed over; [`Producer::send_committed`] also waits for
 //!   the cumulative `Committed`. It **waits** — never refuses — while the
-//!   chosen line's buffer is at its byte bound (S8), while every candidate
-//!   while no server is connected. The server never pauses a producer (plan 9.15).
+//!   chosen line's buffer is at its byte bound (S8), and while no server is
+//!   connected. The server never pauses a producer (plan 9.15).
 //! * A registration once numbered goes only to that server again: after a
 //!   reconnection everything above `Welcome.resume` is sent again under the
 //!   same numbers, or numbered again from `resume + 1` when the server lost
@@ -17,6 +17,11 @@
 //!   keeps one (a durable outbox). `Bye{superseded}`, a reconnection that
 //!   finds the id superseded, and a refused token, version or grant end the
 //!   producer: every waiting and later send fails with [`ProducerError::Refused`].
+//!
+//! The server keeps nothing over a restart and takes no claimable work while
+//! its memory budget is full. Neither fails a send — the sequence goes on —
+//! so both are told apart from it, in [`Producer::losses`]: whoever keeps the
+//! record of the work decides what to send again.
 //!
 //! State (2.10, SDK):
 //!
@@ -39,9 +44,9 @@ use crate::link::Connector;
 use crate::servers::{Server, ServerList};
 pub use budget::RetryBudget;
 use parking_lot::Mutex;
-use ruvent_contract::{ByeReason, Call, Channel, Envelope, EventId, Hello, Link, Outbound, ProducerId, WorkKey};
+use ruvent_contract::{ByeReason, Call, Channel, Envelope, EventId, FaultKind, Hello, Link, Outbound, ProducerId, WorkKey};
 pub use selector::{Candidate, Choice, LeastUnacked, Selector};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -84,7 +89,7 @@ pub struct ProducerConfig {
     pub nonce: Option<[u8; 16]>,
     /// B4: ask the server to keep this producer's entry this long after its last connection.
     pub linger: Option<Duration>,
-    /// `false`: no `Committed` (a volatile broadcast-only producer); nothing is buffered.
+    /// `false`: no `Committed` (a broadcast-only producer); nothing is buffered.
     pub acks: bool,
     /// S8: unacknowledged bytes per line before `send` waits.
     pub unacked_bytes: u64,
@@ -114,6 +119,25 @@ impl Default for ProducerConfig {
             retry_ceiling: 1000,
         }
     }
+}
+
+/// What servers lost of what this producer sent, per server. Counts only grow.
+///
+/// | key | server address |
+/// | --- | --- |
+/// | scope | the producer |
+/// | lifetime | the first loss there ~ the producer's end |
+/// | bound | servers the list ever named |
+/// | cleared by | nobody |
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Losses {
+    /// Restarts noticed: whatever waited or ran there before, committed or
+    /// not, is gone (what was not yet committed is sent again by the SDK).
+    pub restarted: BTreeMap<Server, u64>,
+    /// Times the server said it was full: claimable events sent to it since
+    /// it filled up may not have been taken, though they are committed. It
+    /// says so once per time it fills up, not once per event.
+    pub overloaded: BTreeMap<Server, u64>,
 }
 
 /// Where a send went.
@@ -187,6 +211,8 @@ struct LineState {
     draining: bool,
     buffer: Unacked<Pending>,
     io: Arc<tokio::sync::Mutex<Io>>,
+    /// The resend of the last connection, stopped with the line.
+    resending: Option<Task>,
 }
 
 #[derive(Default)]
@@ -194,13 +220,13 @@ struct State {
     lines: HashMap<Server, LineState>,
     refused: Option<ByeReason>,
     closed: bool,
-    restarts: u64,
 }
 
 struct Shared {
     state: Mutex<State>,
     /// Bumped at every change a waiting send may care about.
     version: watch::Sender<u64>,
+    losses: watch::Sender<Losses>,
     config: ProducerConfig,
     budget: RetryBudget,
 }
@@ -236,7 +262,7 @@ impl Producer {
     /// wait until a server is connected.
     pub fn start(connector: Arc<dyn Connector>, servers: &dyn ServerList, config: ProducerConfig) -> Producer {
         let budget = RetryBudget::new(config.retry_ratio, config.retry_floor, config.retry_ceiling);
-        let shared = Arc::new(Shared { state: Mutex::default(), version: watch::channel(0).0, config, budget });
+        let shared = Arc::new(Shared { state: Mutex::default(), version: watch::channel(0).0, losses: watch::channel(Losses::default()).0, config, budget });
         let mut hello = Hello::producer(&shared.config.credential);
         if let Some(id) = shared.config.id {
             hello.producer = Some(id);
@@ -316,7 +342,14 @@ impl Producer {
 
     /// Restarts noticed so far: a `Welcome` with another server id or generation.
     pub fn restarts(&self) -> u64 {
-        self.shared.state.lock().restarts
+        self.shared.losses.borrow().restarted.values().sum()
+    }
+
+    /// Follows what servers lost: a restart, or a server too full to take
+    /// claimable work. A change means the application's own record of
+    /// unfinished work is worth going over.
+    pub fn losses(&self) -> watch::Receiver<Losses> {
+        self.shared.losses.subscribe()
     }
 
     /// Why the producer ended, if a server ended it.
@@ -509,7 +542,7 @@ fn follow_list(shared: &Arc<Shared>, connector: &Arc<dyn Connector>, hello: &Hel
         }
         let spec = Spec { server: server.clone(), hello: hello.clone(), connector: connector.clone(), reconnect: shared.config.reconnect };
         let line = Line::spawn(spec, events.clone());
-        state.lines.insert(server.clone(), LineState { _line: line, connected: None, draining: false, buffer: Unacked::new(), io: Arc::default() });
+        state.lines.insert(server.clone(), LineState { _line: line, connected: None, draining: false, buffer: Unacked::new(), io: Arc::default(), resending: None });
     }
     drop(state);
     shared.bump();
@@ -545,12 +578,9 @@ async fn handle(shared: &Arc<Shared>, event: Event) {
     match event {
         Event::Up { server, epoch, link, welcome, restarted, .. } => {
             let Some(io) = shared.state.lock().lines.get(&server).map(|line| line.io.clone()) else { return };
-            let mut io = io.lock().await;
+            let mut io = io.lock_owned().await;
             let resend: Vec<Call> = {
                 let mut state = shared.state.lock();
-                if restarted {
-                    state.restarts += 1;
-                }
                 let Some(line) = state.lines.get_mut(&server) else { return };
                 let (dropped, _) = line.buffer.resume(welcome.resume);
                 told(dropped);
@@ -560,12 +590,22 @@ async fn handle(shared: &Arc<Shared>, event: Event) {
             };
             io.link = Some(link.clone());
             io.epoch = epoch;
-            for call in resend {
-                if link.send(call).await.is_err() {
-                    break;
+            // The resend holds the line, not this task: a server that reads
+            // slowly holds up the sends to it and no other server.
+            let resending = tokio::spawn(async move {
+                for call in resend {
+                    if link.send(call).await.is_err() {
+                        break;
+                    }
                 }
+                drop(io);
+            });
+            if let Some(line) = shared.state.lock().lines.get_mut(&server) {
+                line.resending = Some(Task(resending));
             }
-            drop(io);
+            if restarted {
+                shared.losses.send_modify(|losses| *losses.restarted.entry(server).or_default() += 1);
+            }
             shared.bump();
         }
         Event::Message { server, epoch, message, .. } => {
@@ -576,6 +616,11 @@ async fn handle(shared: &Arc<Shared>, event: Event) {
             }
             match *message {
                 Outbound::Committed { seq } => told(line.buffer.ack(seq)),
+                Outbound::Fault { kind: FaultKind::Overloaded, .. } => {
+                    drop(state);
+                    shared.losses.send_modify(|losses| *losses.overloaded.entry(server).or_default() += 1);
+                    return;
+                }
                 _ => return,
             }
             drop(state);

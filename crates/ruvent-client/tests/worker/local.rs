@@ -1,6 +1,6 @@
 use crate::support::*;
 use parking_lot::Mutex;
-use ruvent::{Channel, EngineConfig, Envelope, EventId, Incoming, Methods};
+use ruvent::{Channel, Engine, EngineConfig, Envelope, EventId, Incoming, Methods};
 use ruvent_client::servers::Servers;
 use ruvent_client::worker::{Context, Retry, Service, Worker, WorkerConfig};
 use std::collections::HashMap;
@@ -148,27 +148,22 @@ async fn workers_with_fewer_slots_than_servers_reach_every_server() {
     }
 }
 
-/// M8-6: the server restarts gracefully while a run is in flight. The run
-/// goes on, the worker reconnects, extends and completes under the same
-/// token: nothing is assigned again and no failure is counted.
+/// The server restarts while a run is in flight: the claim went with it. The
+/// run goes on, its late completion is stale and harmless, and the worker
+/// takes what the new server gives it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_graceful_restart_keeps_the_run_claimed_and_counts_nothing() {
-    let path = scratch("worker-restart");
+async fn a_restart_during_a_run_leaves_a_stale_report_and_the_worker_takes_new_work() {
     let local = Arc::new(ruvent_client::link::Local::new());
-    let engine = durable(&path, EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     local.insert("s0", engine.clone());
-    let list = Servers::new(["s0"]);
     let seen = Arc::new(Seen::default());
     let gate = Arc::new(Notify::new());
     let (handler_seen, handler_gate) = (seen.clone(), gate.clone());
-    let failures = Arc::new(AtomicU64::new(u64::MAX));
-    let handler_failures = failures.clone();
-    let worker = Worker::builder(local.clone(), &list)
+    let worker = Worker::builder(local.clone(), &Servers::new(["s0"]))
         .service(Service::new(ch("jobs")).slots(1).on(1, move |cx| {
-            let (seen, gate, failures) = (handler_seen.clone(), handler_gate.clone(), handler_failures.clone());
+            let (seen, gate) = (handler_seen.clone(), handler_gate.clone());
             async move {
                 seen.enter(&cx);
-                failures.store(u64::from(cx.failures()), Ordering::SeqCst);
                 gate.notified().await;
                 seen.leave();
                 Ok(())
@@ -177,24 +172,87 @@ async fn a_graceful_restart_keeps_the_run_claimed_and_counts_nothing() {
         .start();
     preload(&engine, ch("jobs"), 1, 1).await;
     eventually("the run started", || seen.total() == 1).await;
+    let restarted = Engine::start(EngineConfig::default()).await;
+    local.insert("s0", restarted.clone());
     engine.shutdown().await.unwrap();
-    let engine = durable(&path, EngineConfig::default()).await;
-    local.insert("s0", engine.clone());
     eventually("the worker noticed the restart", || worker.stats().restarts >= 1).await;
+    preload(&restarted, ch("jobs"), 1, 1).await;
     gate.notify_one();
-    eventually_async("the completion landed", || {
-        let engine = engine.clone();
+    eventually("the new server's event runs", || seen.total() == 2).await;
+    gate.notify_one();
+    eventually_async("it is completed", || {
+        let engine = restarted.clone();
         async move {
             let stats = stats(&engine).await;
             stats.waiting == 0 && stats.claimed == 0
         }
     })
     .await;
-    let after = stats(&engine).await;
-    assert_eq!((after.counters.reclaimed, after.counters.stale), (0, 0), "nothing reclaimed, the token was current");
-    assert_eq!(seen.runs.lock().values().copied().collect::<Vec<_>>(), [1], "run once");
-    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    let after = stats(&restarted).await;
+    assert_eq!((after.counters.stale, after.counters.faults), (2, 0), "the extension and the completion of the lost claim changed nothing");
+    assert_eq!(seen.twice(), 0);
     worker.shutdown().await;
+}
+
+/// The in-process connector, with a link to `s0` that takes no emitted event.
+struct StuckEmits {
+    local: Arc<ruvent_client::link::Local>,
+}
+
+struct StuckLink(Arc<dyn ruvent_contract::Link>);
+
+#[async_trait::async_trait]
+impl ruvent_client::link::Connector for StuckEmits {
+    async fn open(&self, server: &str, hello: ruvent_contract::Hello) -> std::io::Result<ruvent_client::link::Conn> {
+        let mut connection = self.local.open(server, hello).await?;
+        if server == "s0" {
+            connection.link = Arc::new(StuckLink(connection.link));
+        }
+        Ok(connection)
+    }
+}
+
+#[async_trait::async_trait]
+impl ruvent_contract::Link for StuckLink {
+    async fn send(&self, call: ruvent_contract::Call) -> Result<(), ruvent_contract::Closed> {
+        if matches!(call, ruvent_contract::Call::Register { .. }) {
+            std::future::pending::<()>().await;
+        }
+        self.0.send(call).await
+    }
+}
+
+/// A connection that takes no more calls holds up the handler that waits in
+/// `emit_now` and nothing else: the other server's runs go on, and the
+/// shutdown still ends within its grace.
+#[tokio::test]
+async fn a_server_that_stops_reading_holds_up_its_own_runs_only() {
+    let (local, list, engines) = locals(2, EngineConfig::default()).await;
+    preload(&engines[0], ch("jobs"), 1, 1).await;
+    let stuck = Arc::new(Notify::new());
+    let entered = stuck.clone();
+    let done = Arc::new(AtomicUsize::new(0));
+    let finished = done.clone();
+    let worker = Worker::builder(Arc::new(StuckEmits { local }), &list)
+        .config(WorkerConfig { shutdown_grace: Duration::from_millis(200), ..WorkerConfig::default() })
+        .service(Service::new(ch("jobs")).slots(4).on(1, move |cx| {
+            let (entered, finished) = (entered.clone(), finished.clone());
+            async move {
+                if cx.server() == "s0" {
+                    entered.notify_one();
+                }
+                let _ = cx.emit_now(Envelope::dispatch(ch("tokens"), 2, Vec::new())).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }))
+        .start();
+    within("s0's handler emits", stuck.notified()).await;
+    preload(&engines[1], ch("jobs"), 1, 50).await;
+    eventually("the other server's runs all finish", || done.load(Ordering::SeqCst) == 50).await;
+    let started = std::time::Instant::now();
+    within("shutdown", worker.shutdown()).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
 /// M8-12, B23, requirement 6: the server counts failures and never acts on

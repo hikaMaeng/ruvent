@@ -1,8 +1,11 @@
 //! The timing wheel: lease ends and visibility times wake the engine (2.4).
 //!
-//! Entries are never removed early. Each names a slot and its generation, and
-//! is checked against the slot when it comes due, so an extension, a
-//! completion or a deletion costs nothing here.
+//! An entry is not removed when its lease or delay ends early: each names a
+//! slot and its generation, and is checked against the slot when it comes
+//! due, so an extension, a completion or a deletion costs nothing here.
+//! What that leaves behind is swept once it outnumbers the held events
+//! ([`Wheel::crowded`]); without the sweep a long lease would keep an entry
+//! for every event completed within its length.
 
 use super::slots::Index;
 use std::cmp::Reverse;
@@ -24,14 +27,17 @@ pub(super) struct Entry {
     pub due: Due,
 }
 
+/// Entries kept without looking at how many are stale.
+const SPARE: usize = 4096;
+
 /// The wheel.
 ///
 /// | key | (time, slot, slot generation, what is due) |
 /// | --- | --- |
 /// | scope | one engine |
-/// | lifetime | assignment or delay, until it comes due (checked then) |
-/// | bound | claimed + delayed, plus entries made stale by extensions |
-/// | cleared by | the ledger, as entries come due (`State::process_due`) |
+/// | lifetime | assignment or delay, until it comes due or is swept as stale |
+/// | bound | twice the held events, plus [`SPARE`] |
+/// | cleared by | the ledger: as entries come due, and by `State::sweep_wheel` |
 #[derive(Default)]
 pub(super) struct Wheel {
     waking: BinaryHeap<Reverse<Entry>>,
@@ -53,5 +59,22 @@ impl Wheel {
         } else {
             None
         }
+    }
+
+    /// Whether most entries must be stale, `held` events being held: each
+    /// has at most one entry that still counts.
+    pub fn crowded(&self, held: usize) -> bool {
+        self.waking.len() > 2 * held + SPARE
+    }
+
+    /// Keeps the entries `current` says still count.
+    pub fn sweep(&mut self, mut current: impl FnMut(&Entry) -> bool) {
+        self.waking.retain(|Reverse(entry)| current(entry));
+        self.waking.shrink_to(2 * self.waking.len() + SPARE);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.waking.len()
     }
 }

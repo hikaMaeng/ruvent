@@ -1,22 +1,21 @@
 //! The ledger's rules, decided against the state machine alone: no task, no
-//! socket, no clock. A harness feeds it the time and the commit numbers.
+//! socket, no clock. A harness feeds it the time.
 
 mod candidates;
 mod consume;
 mod invariants;
 mod observe;
 mod produce;
-mod recover;
 mod resources;
-mod storage;
 mod timing;
 
 use super::slots::{JoinId, Place, Slot};
 use super::*;
-use crate::engine::config::{Durability, Grant, MemoryConfig};
+use crate::engine::config::{Grant, MemoryConfig};
 use crate::engine::ops::{Assignment, ByeReason, FaultKind, Hello, Outbound, Refusal, Role};
 use crate::envelope::WorkerId;
 use bytes::Bytes;
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub const P: SessionId = 1;
@@ -24,20 +23,10 @@ pub const W1: SessionId = 2;
 pub const W2: SessionId = 3;
 pub const O: SessionId = 4;
 
-/// A ledger with a clock and commit numbers under the test's control.
+/// A ledger with a clock under the test's control.
 pub struct H {
     pub s: State,
     pub now: u64,
-    pub durable: u64,
-    pub carrying: u64,
-    /// Every record written so far, in order.
-    pub records: Vec<Record>,
-    /// The same records with their serials.
-    pub log: Vec<(u64, Record)>,
-    /// How many of `log` a simulated segment writer has landed (`land_in`).
-    pub written: usize,
-    /// The first serial of each simulated segment.
-    pub firsts: HashMap<u32, u64>,
     /// The next sequence number per numbered connection.
     seqs: HashMap<SessionId, u64>,
     /// The `req` of each (connection, channel label) join made through [`H::join`].
@@ -55,14 +44,10 @@ pub fn ch(label: &str) -> Channel {
     Channel(bytes)
 }
 
-/// The tests' engine: a memory limit far from every test's size, so no
-/// payload is released unless the test asks for it.
+/// The tests' engine: a memory limit far from every test's size,
+/// so nothing is turned away unless the test asks for it.
 pub fn config() -> EngineConfig {
     EngineConfig { memory: MemoryConfig { limit: Some(1 << 40), ..MemoryConfig::default() }, ..EngineConfig::default() }
-}
-
-pub fn strict() -> EngineConfig {
-    EngineConfig { durability: Durability::Strict, ..config() }
 }
 
 pub fn hello(role: Role, byte: u8) -> Hello {
@@ -126,21 +111,12 @@ pub fn closed(effects: &Effects, session: SessionId) -> bool {
 }
 
 impl H {
-    pub fn with(config: EngineConfig, journaled: bool) -> H {
-        let mut s = State::new(&config, Box::new(V7));
-        let records = s.recover(Vec::new(), 0, 0, journaled).unwrap();
-        let log = records.iter().cloned().map(|record| (0, record)).collect();
-        H { s, now: 0, durable: 1, carrying: 2, records, log, written: 0, firsts: HashMap::new(), seqs: HashMap::new(), joined: HashMap::new() }
+    pub fn with(config: EngineConfig) -> H {
+        H { s: State::new(&config, Box::new(V7)), now: 0, seqs: HashMap::new(), joined: HashMap::new() }
     }
 
-    /// No journal: nothing written, every operation committed when applied.
-    pub fn volatile() -> H {
-        Self::with(config(), false)
-    }
-
-    /// A journal; Scheduled or Strict.
-    pub fn durable(strict: bool) -> H {
-        Self::with(if strict { self::strict() } else { config() }, true)
+    pub fn new() -> H {
+        Self::with(config())
     }
 
     /// The usual cast: a producer, two workers, an observer.
@@ -153,76 +129,9 @@ impl H {
     }
 
     pub fn step(&mut self, apply: impl FnOnce(&mut State)) -> Effects {
-        self.s.begin(self.now, self.durable, self.carrying);
+        self.s.begin(self.now);
         apply(&mut self.s);
-        let effects = self.s.take();
-        self.keep(&effects);
-        effects
-    }
-
-    fn keep(&mut self, effects: &Effects) {
-        self.records.extend(effects.records.iter().cloned());
-        self.log.extend(effects.records.iter().cloned().enumerate().map(|(at, record)| (effects.first_serial + at as u64, record)));
-    }
-
-    /// Everything recorded since the last call lands in log segment `segment`
-    /// as a segment log would write it: payloads at made-up offsets, the
-    /// segment reported. The batch being filled is on disk afterwards.
-    pub fn land_in(&mut self, segment: u32, bytes: u64) -> Effects {
-        let fresh = &self.log[self.written..];
-        let located: Vec<(u64, crate::journal::Location)> = fresh
-            .iter()
-            .filter_map(|(serial, record)| match record {
-                Record::Register { event, at: None, .. } => {
-                    Some((*serial, crate::journal::Location { segment, offset: 1000 + serial * 100, len: event.payload.len() as u32, crc: crc32fast::hash(&event.payload) }))
-                }
-                _ => None,
-            })
-            .collect();
-        let through = self.log.last().map_or(0, |(serial, _)| serial + 1);
-        let first = fresh.first().map_or(through, |(serial, _)| *serial);
-        let first = *self.firsts.entry(segment).or_insert(first);
-        self.written = self.log.len();
-        let state = crate::journal::SegmentState { number: segment, lane: crate::journal::Lane::Log, bytes, first, removed: false };
-        let written = crate::journal::Written { located, segments: vec![state], log_bytes: 100 };
-        let landing = self.carrying;
-        self.carrying += 1;
-        self.durable = landing;
-        self.s.begin(self.now, self.durable, self.carrying);
-        self.s.wrote(written, through);
-        self.s.landed(landing);
-        let effects = self.s.take();
-        self.keep(&effects);
-        effects
-    }
-
-    /// The batch being filled is now on disk.
-    pub fn land(&mut self) -> Effects {
-        let landing = self.carrying;
-        self.carrying += 1;
-        self.durable = landing;
-        self.s.begin(self.now, self.durable, self.carrying);
-        self.s.landed(landing);
-        let effects = self.s.take();
-        self.keep(&effects);
-        effects
-    }
-
-    /// The engine hands the batch being filled to the writer; later records go
-    /// in the next one. Returns the handed batch's commit number.
-    pub fn launch(&mut self) -> u64 {
-        self.carrying += 1;
-        self.carrying - 1
-    }
-
-    /// The batches up to `commit` are on disk; the one being filled is not.
-    pub fn land_through(&mut self, commit: u64) -> Effects {
-        self.durable = commit;
-        self.s.begin(self.now, self.durable, self.carrying);
-        self.s.landed(commit);
-        let effects = self.s.take();
-        self.keep(&effects);
-        effects
+        self.s.take()
     }
 
     pub fn advance(&mut self, millis: u64) -> Effects {

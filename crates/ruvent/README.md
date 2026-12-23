@@ -3,13 +3,12 @@
 이벤트 서버의 장부와 엔진이다. 소켓은 없다. 인프로세스에서 바로 쓰거나 [`ruvent-server`](../ruvent-server/README.md)
 뒤에 둔다. 설계는 [개편 계획 v5](../../docs/proposals/library-overhaul.md)를 따른다(지금의 계약은 9.14 라우팅과 채널, 9.15 최소 서버).
 
-공개 경로에서 [ruvent-contract](../ruvent-contract/README.md)의 엔벨롭·코덱·연산 타입·클라이언트 메서드를 재수출한다. 이름 사전, 본문 다이제스트, 장부와 저널, 내장 연결은 코어가 구현한다.
+공개 경로에서 [ruvent-contract](../ruvent-contract/README.md)의 엔벨롭·코덱·연산 타입·클라이언트 메서드를 재수출한다. 이름 사전, 본문 다이제스트, 장부와 내장 연결은 코어가 구현한다.
 
 | 모듈 | 내용 |
 | --- | --- |
 | `names` | 공유 이름 핸들 `Name`, 서버 사전 `Names`(쓸어내기로 크기 상한). 연결의 자격 이름에만 쓴다. 엔벨롭에는 이름이 없다 |
 | `envelope` | 단일 엔벨롭 `Envelope`(머리 38 B: id 16 · 채널 16 · 타입 u16 · flags u16 · 실패 u16, 선택 블록 `not_before`와 착수한 워커 uuid `worker`), 채널 `Channel`(UUIDv7만 받는다), `EventId`·`WorkKey`·`WorkerId`·`Digest`, 서버 타입 `SERVER_TYPE`(0). `envelope::codec`이 바이트 배치와 레코드 종류별 규칙(`Layout`)을 정한다 |
-| `journal` | 형식 7 레코드 집합 `Record`, 쓰기 묶음 `Batch`, `Journal` 계약과 곁의 부품(`Checkpoints`, `Chores`, `Bodies`, `Spool`), 세그먼트 컨테이너 `SegmentLog`(형식 6 이하는 거부), 스트리밍 복구 `Recovered`/`Source`/`Replay`, `Volatile` |
 | `snapshot` | 운영 스냅샷 수집기와 파일 형식 2(`snapshot::read`). 타입 목록으로 고른다 |
 | `engine` | 단일 작성자 엔진 태스크(`Engine`), 장부(`engine::state`), 설정(`EngineConfig`), 연산 값(`Call`, `Outbound`, `Hello`, `Assignment`, `Stats`, 코드 표 `ByeReason`·`FaultKind`·`Refusal`, 삭제 결과 `delete_outcome`) |
 | `methods` | 연산 계약 `Methods`, 그 유일한 구현 `Client`, 응답 분배 `Demux`, 인프로세스 연결 `connect` |
@@ -44,7 +43,7 @@ use std::time::Duration;
 const CALL: u16 = 1;
 
 # async fn demo() {
-let engine = Engine::volatile(EngineConfig::default()).await;
+let engine = Engine::start(EngineConfig::default()).await;
 let (producer, _) = connect(&engine, Hello::producer("svc"), 1024).await.unwrap();
 let (worker, mut inbox) = connect(&engine, Hello::worker("svc"), 1024).await.unwrap();
 // 타입 참여: 어느 채널이든 타입 CALL의 일을 이 워커 uuid로 받는다(nil이면 거절).
@@ -69,22 +68,17 @@ if let Some(Incoming::Pending(join_id)) = inbox.recv().await {
 
 예제는 참여가 끝난 뒤 새 이벤트를 등록한다. 운영 워커는 `join` 직후에도 첫 페이지를 조회해 연결 전부터 대기 중이던 일감을 찾는다. 이후에는 신호를 받거나 다음 페이지가 있을 때 조회한다.
 
-세그먼트 로그: `let (journal, recovered) = SegmentLog::open_with(dir, config.storage.segment_bytes)?; Engine::start(config, journal, recovered).await?`.
-복구는 체크포인트와 꼬리를 디스크에서 흘려 읽고(본문은 읽지 않는다), 새 세대가 디스크에 기록된 뒤에 `start`가 돌아온다.
-정상 종료(`shutdown`)는 멈춘 장부의 체크포인트를 마지막으로 쓴다. 저장의 구조는 [docs/architecture.md](../../docs/architecture.md)의 "저널 형식 7".
+장부는 메모리에만 있다. `Engine::start`는 빈 장부로 시작하고 `shutdown` 뒤에는 아무것도 남지 않는다.
 
 ## 설정 (`EngineConfig`, 계획 8장)
 
 | 필드 | 기본값 | 뜻 |
 | --- | --- | --- |
-| `durability` | `Scheduled` | `Strict`면 착수용 이벤트가 커밋 전에는 배정·통지·backlog·명시 착수 어디에도 보이지 않는다. 두 모드 모두 `Committed`는 fsync 뒤 |
-| `ack_every` | 256 | S2: 기다리는 것이 남아도 확인할 수 있는 미확인이 이만큼이면 `Committed`를 보낸다 |
 | `producers` | 1시간 · 7일 · 100만 · 64 B | B4·S15: 생산자 순번표 보존(`linger`), 요청 상한, 항목 상한, 항목당 회계 바이트 |
 | `reconnect_grace` | 3초 | S20: 닫힌 연결의 다 쓴 배정의 기한 |
 | `max_follow_ups` | 1,024 | S10 |
-| `memory` | 물리 메모리 50% · 예약 10% · 고수위 80% · 해제 7/8 · 메타 180 B · 깊이 목표 1억 | S5·S22. 고수위에서는 캐시된 본문만 내린다(페이징). 아무도 멈추지 않는다 |
+| `memory` | 물리 메모리 50%(읽을 수 없으면 8 GiB) · 예약 10% · 고수위 80% · 메타 180 B · 깊이 목표 1억 | S5·S22. 예산(한도 − 예약)을 넘으면 새 착수용 등록을 받지 않고 연결마다 한 번 `Fault{Overloaded}`로 알린다. 고수위 아래로 내려가면 다음 과부하를 다시 알린다. 완료와 후속은 항상 받는다 |
 | `stats_top` | 16 | B24 |
-| `storage` | 세그먼트 64 MiB · 이주 10% · 조각 4,096 · 꼬리 8배 · 꼬리 상한 8 GiB · 디스크 예약 4세그먼트/10% · 용량 없음 · 미리 읽기 16 · 동시 읽기 64 · 조각 대기 2 | S3·S4·S6·S17. `disk_capacity`를 주어야 디스크 예산·고수위·이주 계기가 선다 |
 | `batch_max`, `inbox`, `outbound`, `backlog_page` | 2048, 65,536, 65,536, 1024 | 엔진 묶음, 연산함, 연결 송신 버퍼(개수), backlog 한 쪽 |
 | `grants` | `None`(모두 허용) | 서비스 자격별 메서드(`Operate` 포함). 그보다 좁은 범위는 없다 |
 | `snapshot` | `None` | 운영 스냅샷(타입 목록, 빈 목록 = 모든 타입) |

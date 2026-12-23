@@ -18,8 +18,8 @@
 //! | `protocol` | reconnects (the owner's numbering starts over from `Welcome.resume`) |
 //!
 //! A `Welcome` whose server id or generation differs from the previous one
-//! is a restart: `restarted` in `Event::Up` (the generation rises only at a
-//! start, 2.1).
+//! is a restart: `restarted` in `Event::Up` (the server takes a new id at
+//! every start, and holds nothing from before).
 
 pub mod backoff;
 

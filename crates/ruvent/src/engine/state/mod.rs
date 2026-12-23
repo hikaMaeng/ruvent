@@ -1,45 +1,36 @@
 //! The ledger: the engine's state and the rules the server keeps — nothing else.
 //!
 //! The rules: producer sequences and cumulative commit acknowledgement,
-//! windows and round-robin assignment, leases and delays, failure counts,
-//! Strict visibility. What to do after so many failures, how long an event
-//! may live, and how fast producers may go are the workers' and proxies'
+//! windows and round-robin assignment, leases and delays, failure counts and
+//! the memory budget. What to do after so many failures, how long an event
+//! may live, and what must survive a restart are the workers' and proxies'
 //! business (0.3, requirement 6, plan 9.15).
 //!
 //! This is a plain state machine: calls go in, [`Effects`] come out. It owns
-//! no task, no socket and no clock; the engine feeds it the time, the commit
-//! number of the batch it is filling (`carrying`) and the last one on disk
-//! (`durable`).
+//! no task, no socket and no clock; the engine feeds it the time.
 //!
 //! ## State (2.10, the ledger's rows)
 //!
 //! | state | key | scope | lifetime | bound | cleared by |
 //! | --- | --- | --- | --- | --- | --- |
-//! | ledger metadata | slot (`Slots`, id → slot) | server | registration ~ completion, deletion | the events not completed; payloads page out (2.5) | ledger |
+//! | ledger metadata | slot (`Slots`, id → slot) | server | registration ~ completion, deletion | the memory budget (`memory`), plus follow-ups | ledger |
 //! | waiting order | (channel, type) → work key (`Lane`) | server | while waiting | as the metadata | ledger |
-//! | uptime | server | server, in every journal batch | from the first start | 8 bytes | ledger |
-//! | producer table | producer id (`Producers`) | server, journaled | first connection ~ last close + linger | `max_entries` × entry bytes | ledger |
-//! | unacknowledged commits | producer (`Producers::acks`, `Producer::waits`) | ledger | apply ~ `Committed` | connected producers | ledger (landing batch and batch end) |
+//! | producer table | producer id (`Producers`) | server | first connection ~ last close + linger | `max_entries` × entry bytes | ledger |
 //! | joins and windows | (work connection, `Join` req) → selection, window, held, signal bit (`Join`) | server | `Join` ~ close | the window | ledger |
 //! | joins by type | type → joins without a channel (`type_joins`) | server | `Join` ~ close or a replacing `Join` | joins × their types | ledger |
 //! | lanes by type | type → lanes (`typed_lanes`) | server | while a lane of that type exists | the lanes | ledger (`tidy`) |
-//! | timing wheel | (time, slot, generation) (`Wheel`) | server | assignment, delay ~ due | claimed + delayed | ledger |
+//! | timing wheel | (time, slot, generation) (`Wheel`) | server | assignment, delay ~ due | twice the held events, plus a constant | ledger |
 //! | subscriptions | channel → connections (`Subscribers`) | server | subscribe ~ unsubscribe, close | subscriptions | ledger |
+//! | overload mark | server (`overloaded`) | server | a registration did not fit ~ memory below the high watermark | 1 | ledger (`check_memory`) |
 //! | drain mark | server | server | `Drain` ~ stop | 1 | operator |
-//! | body cache | slot (`Slot::payload`; release order in `cache`) | server | registration or read-ahead ~ released at the watermark, or the event leaves | managed memory: released past the high watermark | ledger (`release_cache`) |
-//! | unlocated registrations | serial → slot (`unlocated`) | ledger | durable registration ~ its write lands | registrations in flight | ledger (`wrote`) |
-//! | reads ahead | slot (`warming`) | ledger | asked ~ answered | `read_ahead` × cold heads out | ledger (`warmed`) |
-//! | segment book, frees, relocation | segment (`disk::Book`) | log directory | reported ~ removed | segments on disk | ledger, on the container's reports |
-//! | checkpoint walk | slot cursor (`checkpoint::Scan`) | one checkpoint | begin ~ durable or aborted | one | ledger |
 //!
 //! Fault dedup per (connection, kind) lives in `Session::faults`: the
 //! connection owner may dedup again; the ledger does it so a misconfigured
 //! producer cannot fill the send buffer with faults.
 
 mod candidates;
-mod checkpoint;
 mod consume;
-mod disk;
+mod hash;
 mod lanes;
 mod legacy_push;
 mod lifecycle;
@@ -47,28 +38,20 @@ mod memory;
 mod observe;
 mod produce;
 mod producers;
-mod recover;
 mod slots;
 mod wheel;
 
-pub use disk::Warm;
+pub(super) use hash::FastMap;
 
 use super::config::{EngineConfig, Grants, Method};
 use super::ops::{ByeReason, Call, Counters, FaultKind, Hello, Outbound, Refusal, Role, SessionId, Welcome};
-use crate::envelope::{Channel, Envelope, EventId, ProducerId, WorkKey, WorkerId};
-use crate::journal::{Location, Record, Spooled};
+use crate::envelope::{Channel, Envelope, EventId, ProducerId, WorkKey};
 use crate::names::{Name, Names};
+use hash::FastSet;
 use lanes::{LaneKey, Routing};
 use producers::Producers;
-use slots::{Index, Slots};
-use std::collections::{HashMap, HashSet, VecDeque};
+use slots::Slots;
 use wheel::Wheel;
-
-/// Only a completion can carry server-owned spool handles across the engine inbox.
-pub(super) enum ReceivedCall {
-    Call(Call),
-    CompleteSpooled { seq: u64, id: EventId, worker: WorkerId, follow_ups: Vec<Envelope>, spooled: Vec<(u32, Spooled)> },
-}
 
 /// Where fresh ids come from. UUIDv7 unless a test supplies its own.
 pub trait IdSource: Send + 'static {
@@ -90,28 +73,31 @@ pub struct Outgoing {
     pub session: SessionId,
     /// `None`: close the connection after everything before it.
     pub message: Option<Outbound>,
-    /// Released only once the batch with this commit number is on disk.
-    pub gate: Option<u64>,
-    /// The event's payload is only on disk here: read it into the message's
-    /// envelope before it goes out (2.5, the read path).
-    pub read: Option<Location>,
 }
 
 /// What the ledger produced since the last [`State::take`].
 #[derive(Default, Debug)]
 pub struct Effects {
-    pub records: Vec<Record>,
-    /// The serial of `records[0]`.
-    pub first_serial: u64,
     pub sends: Vec<Outgoing>,
     /// Copies for the operational snapshot.
     pub observed: Vec<Envelope>,
-    /// Payloads to read ahead into the cache; answer each with [`State::warmed`].
-    pub warm: Vec<Warm>,
-    /// Payloads to copy to the long-lived lane; answer with [`State::relocated`].
-    pub relocate: Vec<Location>,
-    /// Segments that may be removed once no read pins them.
-    pub delete: Vec<u32>,
+}
+
+/// A credential's methods, looked up once when its connection opens: grants
+/// do not change while the engine runs.
+#[derive(Clone, Copy)]
+struct Granted(u8);
+
+impl Granted {
+    fn of(grants: &Option<Grants>, credential: &Name) -> Self {
+        let Some(grants) = grants else { return Granted(u8::MAX) };
+        let methods = grants.get(credential.as_str()).map_or(&[][..], |grant| &grant.methods);
+        Granted(methods.iter().fold(0, |bits, method| bits | 1 << *method as u8))
+    }
+
+    fn allows(self, method: Method) -> bool {
+        self.0 & 1 << method as u8 != 0
+    }
 }
 
 /// One open connection.
@@ -124,11 +110,12 @@ pub struct Effects {
 struct Session {
     role: Role,
     max_body: u64,
-    credential: Name,
+    /// What its credential may do.
+    granted: Granted,
     producer: Option<ProducerId>,
     acks: bool,
     /// Its subscriptions.
-    channels: HashSet<Channel>,
+    channels: FastSet<Channel>,
     /// Fault kinds already told on this connection (2.7).
     faults: u8,
 }
@@ -142,10 +129,10 @@ struct Session {
 /// | cleared by | `State::unsubscribe_from`, `State::close` |
 #[derive(Default)]
 struct Subscribers {
-    exact: HashMap<Channel, Vec<SessionId>>,
+    exact: FastMap<Channel, Vec<SessionId>>,
 }
 
-fn remove_from<K: std::hash::Hash + Eq, V: PartialEq>(map: &mut HashMap<K, Vec<V>>, name: &K, item: V) {
+fn remove_from<K: std::hash::Hash + Eq, V: PartialEq>(map: &mut FastMap<K, Vec<V>>, name: &K, item: V) {
     if let Some(list) = map.get_mut(name) {
         list.retain(|held| *held != item);
         if list.is_empty() {
@@ -160,6 +147,10 @@ impl Subscribers {
         if !list.contains(&session) {
             list.push(session);
         }
+    }
+
+    fn any(&self, channel: &Channel) -> bool {
+        self.exact.contains_key(channel)
     }
 
     fn remove(&mut self, channel: &Channel, session: SessionId) {
@@ -185,73 +176,57 @@ pub struct State {
     server_id: [u8; 16],
     generation: u32,
     arrival: u64,
-    /// Accumulated uptime (ms) of the batch being applied.
+    /// The time (ms since the start) of the batch being applied.
     now: u64,
-    /// The last commit number on disk.
-    durable: u64,
-    /// The commit number of the batch this batch's records go in.
-    carrying: u64,
-    /// The serial the next record takes.
-    serial: u64,
-    journaled: bool,
-    strict: bool,
     memory_limit: u64,
+    memory_budget: u64,
+    memory_high: u64,
+    /// A registration was not taken for want of memory, and memory has not
+    /// fallen below the high watermark since.
+    overloaded: bool,
     slots: Slots,
     routing: Routing,
     wheel: Wheel,
     producers: Producers,
     /// Bytes counted for every slot.
     slot_bytes: u64,
-    sessions: HashMap<SessionId, Session>,
+    sessions: FastMap<SessionId, Session>,
     subscribers: Subscribers,
-    /// Lanes that got events still waiting for the disk (Strict): offered when it lands.
-    awaiting: VecDeque<(u64, LaneKey)>,
     /// Work for the end of the current step.
     to_offer: Vec<LaneKey>,
     draining: bool,
     counters: Counters,
     id_source: Box<dyn IdSource>,
     effects: Effects,
-    book: disk::Book,
-    unlocated: VecDeque<(u64, Index, u32)>,
-    cache: VecDeque<(Index, u32)>,
-    warming: HashSet<Index>,
-    scan: Option<checkpoint::Scan>,
 }
 
 impl State {
     pub fn new(config: &EngineConfig, id_source: Box<dyn IdSource>) -> Self {
+        let memory_limit = config.memory.resolved_limit();
+        let memory_budget = memory_limit.saturating_sub((memory_limit as f64 * config.memory.reserve) as u64);
         State {
             config: config.clone(),
             names: Names::default(),
-            server_id: config.server_id.unwrap_or_else(|| EventId::new_v7().0),
-            generation: 0,
+            server_id: EventId::new_v7().0,
+            generation: 1,
             arrival: 0,
             now: 0,
-            durable: 0,
-            carrying: 1,
-            serial: 0,
-            journaled: true,
-            strict: config.durability == super::config::Durability::Strict,
-            memory_limit: config.memory.resolved_limit(),
+            memory_limit,
+            memory_budget,
+            memory_high: (memory_budget as f64 * config.memory.high_watermark) as u64,
+            overloaded: false,
             slots: Slots::default(),
             routing: Routing::default(),
             wheel: Wheel::default(),
             producers: Producers::default(),
             slot_bytes: 0,
-            sessions: HashMap::new(),
+            sessions: FastMap::default(),
             subscribers: Subscribers::default(),
-            awaiting: VecDeque::new(),
             to_offer: Vec::new(),
             draining: false,
             counters: Counters::default(),
             id_source,
             effects: Effects::default(),
-            book: disk::Book::default(),
-            unlocated: VecDeque::new(),
-            cache: VecDeque::new(),
-            warming: HashSet::new(),
-            scan: None,
         }
     }
 
@@ -277,91 +252,33 @@ impl State {
         self.wheel.next()
     }
 
-    /// Starts a batch at uptime `now`. `durable` is the last commit number on
-    /// disk; `carrying` the one this batch's records will be written under.
-    pub fn begin(&mut self, now: u64, durable: u64, carrying: u64) {
+    /// Starts a batch at uptime `now`.
+    pub fn begin(&mut self, now: u64) {
         self.now = self.now.max(now);
-        self.durable = durable;
-        self.carrying = carrying;
-        if self.effects.records.is_empty() {
-            self.effects.first_serial = self.serial;
-        }
     }
 
-    /// Ends a batch: what is due, expired, the producers' sequences and
-    /// acknowledgements, the memory check; then hands over what it produced.
+    /// Ends a batch: what is due, the producers' acknowledgements, the
+    /// upkeep; then hands over what it produced.
     pub fn take(&mut self) -> Effects {
         self.process_due();
         self.settle();
         self.flush_producers();
         self.check_memory();
-        self.settle();
-        self.tend_disk();
-        let effects = std::mem::take(&mut self.effects);
-        self.effects.first_serial = self.serial;
-        effects
+        self.sweep_wheel();
+        std::mem::take(&mut self.effects)
     }
 
-    /// The batch with commit number `commit` is on disk.
-    pub fn landed(&mut self, commit: u64) {
-        self.durable = self.durable.max(commit);
-        self.apply_frees(commit);
-        while self.producers.acks.front().is_some_and(|(waiting, _)| *waiting <= commit) {
-            let Some((_, id)) = self.producers.acks.pop_front() else { break };
-            if let Some(producer) = self.producers.entries.get_mut(&id) {
-                producer.landed(commit);
-                let session = producer.session;
-                let quiet = producer.quiet;
-                if let Some(seq) = producer.ack(self.config.ack_every) {
-                    if let (Some(session), false) = (session, quiet) {
-                        self.send(session, Outbound::Committed { seq }, None);
-                    }
-                }
-            }
-        }
-        while self.awaiting.front().is_some_and(|(waiting, _)| *waiting <= commit) {
-            let Some((_, lane)) = self.awaiting.pop_front() else { break };
-            self.to_offer.push(lane);
-        }
-        self.settle();
-    }
-
-    fn record(&mut self, record: Record) -> u64 {
-        let serial = self.serial;
-        self.serial += 1;
-        self.effects.records.push(record);
-        serial
-    }
-
-    /// Records a change of the slot at `index` and stamps it with the commit
-    /// number and serial (2.1: the last change's).
-    fn record_for(&mut self, index: Index, record: Record) {
-        let serial = self.record(record);
-        let carrying = self.carrying;
-        if let Some(slot) = self.slots.get_mut(index) {
-            slot.commit = carrying;
-            slot.serial = serial;
-        }
-    }
-
-    fn send(&mut self, session: SessionId, message: Outbound, gate: Option<u64>) {
-        self.effects.sends.push(Outgoing { session, message: Some(message), gate, read: None });
-    }
-
-    /// A message carrying the event at `index`: its payload is read first if
-    /// it is cold.
-    fn send_event(&mut self, session: SessionId, message: Outbound, gate: Option<u64>, index: Index) {
-        let read = self.slots.get(index).filter(|slot| slot.cold()).and_then(|slot| slot.at);
-        self.effects.sends.push(Outgoing { session, message: Some(message), gate, read });
+    fn send(&mut self, session: SessionId, message: Outbound) {
+        self.effects.sends.push(Outgoing { session, message: Some(message) });
     }
 
     /// Tells the connection why, closes it after everything sent before, and
     /// forgets it now: nothing it sent later is applied.
     fn close_session(&mut self, session: SessionId, bye: Option<ByeReason>) {
         if let Some(reason) = bye {
-            self.send(session, Outbound::Bye(reason), None);
+            self.send(session, Outbound::Bye(reason));
         }
-        self.effects.sends.push(Outgoing { session, message: None, gate: None, read: None });
+        self.effects.sends.push(Outgoing { session, message: None });
         self.close(session, &[]);
     }
 
@@ -371,13 +288,9 @@ impl State {
         if let Some(open) = self.sessions.get_mut(&session) {
             if open.faults & kind.bit() == 0 {
                 open.faults |= kind.bit();
-                self.send(session, Outbound::Fault { kind, detail }, None);
+                self.send(session, Outbound::Fault { kind, detail });
             }
         }
-    }
-
-    fn allowed(&self, credential: &Name, method: Method) -> bool {
-        allowed(&self.config.grants, credential, method)
     }
 
     fn fresh_id(&mut self) -> EventId {
@@ -395,17 +308,6 @@ impl State {
         key
     }
 
-    /// Whether other connections may see the event now (Strict, 2.7).
-    fn visible(&self, slot: &slots::Slot) -> bool {
-        !(self.strict && slot.fixed.durable && slot.fixed.visible_from > self.durable)
-    }
-
-    /// The commit number a send about this slot must wait for under Strict.
-    fn gate_for(&self, index: Index) -> Option<u64> {
-        let slot = self.slots.get(index)?;
-        (self.strict && slot.fixed.durable && slot.fixed.visible_from > self.durable).then_some(slot.fixed.visible_from)
-    }
-
     /// Opens a connection. Its first message is `Welcome`, or `Bye`.
     pub fn open(&mut self, session: SessionId, hello: Hello) {
         self.open_with_body_limit(session, hello, usize::MAX);
@@ -413,10 +315,10 @@ impl State {
 
     pub(super) fn open_with_body_limit(&mut self, session: SessionId, hello: Hello, max_body: usize) {
         let credential = self.names.adopt(&hello.credential);
-        self.sessions.insert(session, Session { role: hello.role, max_body: max_body as u64, credential: credential.clone(), producer: None, acks: hello.acks, channels: HashSet::new(), faults: 0 });
+        let granted = Granted::of(&self.config.grants, &credential);
+        self.sessions.insert(session, Session { role: hello.role, max_body: max_body as u64, granted, producer: None, acks: hello.acks, channels: FastSet::default(), faults: 0 });
         let mut resume = 0;
         let mut superseded = false;
-        let mut gate = None;
         if hello.role != Role::Observe {
             let Some(id) = hello.producer else {
                 return self.close_session(session, Some(ByeReason::Protocol));
@@ -424,10 +326,11 @@ impl State {
             if hello.role == Role::Produce && self.draining {
                 return self.close_session(session, Some(ByeReason::Draining));
             }
-            if hello.role == Role::Produce && !(self.allowed(&credential, Method::RegisterClaimable) || self.allowed(&credential, Method::RegisterDispatch)) {
+            if hello.role == Role::Produce && !(granted.allows(Method::RegisterClaimable) || granted.allows(Method::RegisterDispatch)) {
                 return self.close_session(session, Some(ByeReason::Forbidden));
             }
             let linger = hello.linger_ms.unwrap_or(millis(self.config.producers.linger)).min(millis(self.config.producers.linger_max));
+            self.producers.expire(self.now);
             if !self.producers.entries.contains_key(&id) {
                 self.producers.make_room(self.config.producers.max_entries);
                 self.producers.entries.insert(id, producers::Producer::new(hello.nonce, linger));
@@ -449,14 +352,14 @@ impl State {
                 producer.linger_ms = producer.linger_ms.max(linger);
                 producer.quiet = !hello.acks;
                 resume = producer.applied;
-                gate = producer.last_wait();
+                producer.acked = producer.applied;
             }
             if let Some(open) = self.sessions.get_mut(&session) {
                 open.producer = Some(id);
             }
         }
         let welcome = Welcome { server_id: self.server_id, generation: self.generation, credential, resume, superseded };
-        self.send(session, Outbound::Welcome(welcome), gate);
+        self.send(session, Outbound::Welcome(welcome));
     }
 
     /// A connection closed. `unwritten` are the event ids of assignments its
@@ -478,15 +381,7 @@ impl State {
     /// Applies one call from `session`. A call from a connection that is no
     /// longer open has nobody to answer and is dropped.
     pub fn call(&mut self, session: SessionId, call: Call) {
-        self.receive(session, ReceivedCall::Call(call));
-    }
-
-    pub(super) fn receive(&mut self, session: SessionId, received: ReceivedCall) {
-        let (call, spooled) = match received {
-            ReceivedCall::Call(call) => (call, Vec::new()),
-            ReceivedCall::CompleteSpooled { seq, id, worker, follow_ups, spooled } => (Call::Complete { seq, id, worker, follow_ups }, spooled),
-        };
-        let Some((role, credential, producer)) = self.sessions.get(&session).map(|open| (open.role, open.credential.clone(), open.producer)) else { return };
+        let Some((role, granted, producer)) = self.sessions.get(&session).map(|open| (open.role, open.granted, open.producer)) else { return };
         let (sender, sequenced, request) = match &call {
             Call::Register { seq: Some(seq), .. } | Call::Delete { seq, .. } => (Role::Produce, Some(*seq), None),
             Call::Complete { seq, .. } => (Role::Work, Some(*seq), None),
@@ -497,96 +392,65 @@ impl State {
         if sender != role {
             self.fault(session, FaultKind::Malformed, "this call is not one this connection's role sends");
             if let Some(req) = request {
-                self.send(session, Outbound::Refused { req, reason: Refusal::Malformed }, None);
+                self.send(session, Outbound::Refused { req, reason: Refusal::Malformed });
             }
             return;
         }
         // Sequenced calls: drop retransmissions, close on a gap.
-        let mut numbered = None;
         if let (Some(seq), Some(id)) = (sequenced, producer) {
-            let applied = self.producers.entries.get(&id).map_or(0, |producer| producer.applied);
-            if seq <= applied {
+            let Some(entry) = self.producers.entries.get_mut(&id) else { return };
+            if seq <= entry.applied {
                 self.counters.retransmits += 1;
                 return;
             }
-            if seq > applied + 1 {
+            if seq > entry.applied + 1 {
                 self.fault(session, FaultKind::SequenceGap, "sequence number skipped ahead");
                 return self.close_session(session, Some(ByeReason::Protocol));
             }
-            if let Some(entry) = self.producers.entries.get_mut(&id) {
-                entry.applied = seq;
-            }
+            entry.applied = seq;
             self.producers.touch(id);
-            numbered = Some((id, seq));
         }
-        let before = self.effects.records.len();
         match call {
-            Call::Register { event, .. } => self.register(session, role, &credential, event),
-            Call::Delete { id, result, key, .. } => self.delete(session, &credential, id, result, key),
-            Call::Join { req, worker, channel, types, lease_ms, dispatch } => self.join(session, &credential, req, worker, channel, types, lease_ms, dispatch),
-            Call::ClaimCandidate { req, join, id, key } => self.claim_candidate(session, &credential, req, join, id, key),
-            Call::Candidates { req, join, after, limit } => self.candidates(session, &credential, req, join, after, limit),
+            Call::Register { event, .. } => self.register(session, role, granted, event),
+            Call::Delete { id, result, key, .. } => self.delete(session, granted, id, result, key),
+            Call::Join { req, worker, channel, types, lease_ms, dispatch } => self.join(session, granted, req, worker, channel, types, lease_ms, dispatch),
+            Call::ClaimCandidate { req, join, id, key } => self.claim_candidate(session, granted, req, join, id, key),
+            Call::Candidates { req, join, after, limit } => self.candidates(session, granted, req, join, after, limit),
             Call::Window { join, count, bytes } => self.window(session, join, count, bytes),
-            Call::Complete { id, worker, follow_ups, .. } => self.complete(session, &credential, id, worker, follow_ups, spooled),
+            Call::Complete { id, worker, follow_ups, .. } => self.complete(session, granted, id, worker, follow_ups),
             Call::Extend { id, worker } => self.extend(session, id, worker),
-            Call::Release { id, worker, delay_ms, failed } => self.give_back(session, &credential, id, worker, delay_ms, failed),
-            Call::Claim { req, id, worker, lease_ms } => self.claim(session, &credential, req, id, worker, lease_ms),
-            Call::Subscribe { req, channel, after } => self.subscribe(session, &credential, req, channel, after),
+            Call::Release { id, worker, delay_ms, failed } => self.give_back(session, granted, id, worker, delay_ms, failed),
+            Call::Claim { req, id, worker, lease_ms } => self.claim(session, granted, req, id, worker, lease_ms),
+            Call::Subscribe { req, channel, after } => self.subscribe(session, granted, req, channel, after),
             Call::Unsubscribe { req, channel } => {
                 if let Some(open) = self.sessions.get_mut(&session) {
                     open.channels.remove(&channel);
                 }
                 self.subscribers.remove(&channel, session);
-                self.send(session, Outbound::Unsubscribed { req }, None);
+                self.send(session, Outbound::Unsubscribed { req });
             }
-            Call::Stats { req } => self.stats(session, &credential, req),
-            Call::Drain { req } => self.drain(session, &credential, req),
-        }
-        if let Some((id, seq)) = numbered {
-            if self.effects.records.len() > before {
-                let carrying = self.carrying;
-                self.producers.wait_for(id, carrying, seq);
-            }
+            Call::Stats { req } => self.stats(session, granted, req),
+            Call::Drain { req } => self.drain(session, granted, req),
         }
         self.settle();
     }
 
-    /// Puts the producers' sequences in this batch and tells them `Committed`
-    /// where the rule says so (2.3).
+    /// Tells every producer that sent something in this batch how far it was
+    /// applied: one `Committed` per batch, whatever the batch held (2.3).
     fn flush_producers(&mut self) {
-        let touched = std::mem::take(&mut self.producers.touched);
-        for id in touched {
+        let mut touched = std::mem::take(&mut self.producers.touched);
+        for id in touched.drain(..) {
             let Some(producer) = self.producers.entries.get_mut(&id) else { continue };
-            if std::mem::take(&mut producer.durable_now) && self.journaled {
+            if producer.applied == producer.acked {
+                continue;
+            }
+            producer.acked = producer.applied;
+            if let (Some(session), false) = (producer.session, producer.quiet) {
                 let seq = producer.applied;
-                let (number, define) = match producer.number {
-                    Some(number) => (number, false),
-                    None => {
-                        let number = self.producers.next_number;
-                        producer.number = Some(number);
-                        (number, true)
-                    }
-                };
-                if define {
-                    self.producers.next_number += 1;
-                    self.record(Record::ProducerDef { number, id });
-                }
-                self.record(Record::Producer { number, seq });
-            }
-            self.ack_producer(&id);
-        }
-    }
-
-    fn ack_producer(&mut self, id: &ProducerId) {
-        let every = self.config.ack_every;
-        let Some(producer) = self.producers.entries.get_mut(id) else { return };
-        let session = producer.session;
-        let quiet = producer.quiet;
-        if let Some(seq) = producer.ack(every) {
-            if let (Some(session), false) = (session, quiet) {
-                self.send(session, Outbound::Committed { seq }, None);
+                self.send(session, Outbound::Committed { seq });
             }
         }
+        self.producers.touched = touched;
     }
 
     /// Runs the work a step left: fills joins that got room, then offers the
@@ -601,26 +465,23 @@ impl State {
                 break;
             }
             let mut lanes = std::mem::take(&mut self.to_offer);
-            lanes.sort();
-            lanes.dedup();
-            for lane in lanes {
+            if lanes.len() > 1 {
+                lanes.sort_unstable();
+                lanes.dedup();
+            }
+            for lane in lanes.drain(..) {
                 if self.offer_to_windows(&lane) {
                     self.signal_pending(&lane);
                 }
             }
+            // Offering queues no lane: the emptied list keeps its room.
+            self.to_offer = lanes;
         }
     }
 }
 
 fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn allowed(grants: &Option<Grants>, credential: &Name, method: Method) -> bool {
-    match grants {
-        None => true,
-        Some(grants) => grants.get(credential.as_str()).is_some_and(|grant| grant.allows(method)),
-    }
 }
 
 #[cfg(test)]

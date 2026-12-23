@@ -7,8 +7,6 @@ fn join(h: &mut H, session: SessionId) -> Effects {
 
 fn page(h: &mut H, session: SessionId, after: Option<WorkKey>, limit: u32) -> (Vec<Candidate>, bool) {
     let effects = h.call(session, Call::Candidates { req: 8, join: 7, after, limit });
-    assert!(effects.records.is_empty(), "discovery journals nothing");
-    assert!(effects.warm.is_empty() && effects.sends.iter().all(|send| send.read.is_none()), "metadata does not read the body");
     let Ok::<[Outbound; 1], _>([Outbound::Candidates { req: 8, events, more }]) = sent(&effects, session).try_into() else { panic!("expected one page") };
     (events, more)
 }
@@ -26,14 +24,11 @@ fn pending(effects: &Effects, session: SessionId) -> bool {
 }
 
 #[test]
-fn candidate_pages_merge_selected_lanes_and_report_uncached_lengths_without_claiming() {
-    let mut h = H::with(EngineConfig { backlog_page: 2, ..config() }, true).cast();
+fn candidate_pages_merge_selected_lanes_and_report_payload_lengths_without_claiming() {
+    let mut h = H::with(EngineConfig { backlog_page: 2, ..config() }).cast();
     for (i, channel, kind) in [(1, "a", 4), (2, "b", 1), (3, "a", 3), (4, "b", 4)] {
         h.produce(P, Envelope::claimable(ch(channel), kind, Bytes::from(vec![7; i as usize])).with_id(id(i)));
     }
-    h.land_in(1, 1000);
-    h.s.release_cache(0);
-    assert!(h.slot(id(1)).unwrap().cold());
     assert_eq!(sent(&join(&mut h, W1), W1), [Outbound::Joined { req: 7 }]);
 
     let (first, more) = page(&mut h, W1, None, u32::MAX);
@@ -52,20 +47,20 @@ fn candidate_pages_merge_selected_lanes_and_report_uncached_lengths_without_clai
 
 #[test]
 fn a_candidate_page_needs_its_own_join_the_claim_grant_and_a_positive_limit() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     join(&mut h, W1);
     let ask = |h: &mut H, session, limit| sent(&h.call(session, Call::Candidates { req: 8, join: 7, after: None, limit }), session);
     assert_eq!(ask(&mut h, W2, 1), [Outbound::Refused { req: 8, reason: Refusal::Malformed }]);
     assert_eq!(ask(&mut h, W1, 0), [Outbound::Refused { req: 8, reason: Refusal::Malformed }]);
     assert!(ask(&mut h, O, 1).contains(&Outbound::Refused { req: 8, reason: Refusal::Malformed }));
-    let mut h = H::with(EngineConfig { grants: Some(Grants::new()), ..config() }, false);
+    let mut h = H::with(EngineConfig { grants: Some(Grants::new()), ..config() });
     h.open(W1, hello(Role::Work, 2));
     assert_eq!(ask(&mut h, W1, 1), [Outbound::Refused { req: 8, reason: Refusal::Forbidden }]);
 }
 
 #[test]
 fn candidates_stop_at_the_wire_limit_even_if_the_server_page_is_larger() {
-    let mut h = H::with(EngineConfig { backlog_page: MAX_CANDIDATES as usize + 8, ..config() }, false).cast();
+    let mut h = H::with(EngineConfig { backlog_page: MAX_CANDIDATES as usize + 8, ..config() }).cast();
     join(&mut h, W1);
     for _ in 0..=MAX_CANDIDATES {
         h.register("a");
@@ -80,7 +75,7 @@ fn candidates_stop_at_the_wire_limit_even_if_the_server_page_is_larger() {
 
 #[test]
 fn competing_workers_can_discover_the_same_event_but_only_one_claim_starts_a_lease() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     join(&mut h, W1);
     join(&mut h, W2);
     let registration = h.produce(P, work("work").with_id(id(1)));
@@ -109,7 +104,7 @@ fn competing_workers_can_discover_the_same_event_but_only_one_claim_starts_a_lea
 
 #[test]
 fn pending_rearms_for_new_work_delayed_releases_and_reconnecting_workers() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     assert_eq!(sent(&join(&mut h, W1), W1), [Outbound::Joined { req: 7 }]);
     assert!(pending(&h.produce(P, work("a").with_id(id(1))), W1));
     assert!(sent(&h.produce(P, work("b").with_id(id(2))), W1).is_empty());
@@ -131,25 +126,8 @@ fn pending_rearms_for_new_work_delayed_releases_and_reconnecting_workers() {
 }
 
 #[test]
-fn strict_candidates_wake_only_when_the_registration_lands() {
-    let mut h = H::durable(true).cast();
-    join(&mut h, W1);
-    let registered = h.produce(P, work("a").with_id(id(1)));
-    assert!(!pending(&registered, W1));
-    assert_eq!(sent(&join(&mut h, W2), W2), [Outbound::Joined { req: 7 }]);
-    assert_eq!(page(&mut h, W2, None, 1), (Vec::new(), false));
-    let hidden = h.slot(id(1)).unwrap().envelope().notice();
-    assert_eq!(sent(&acquire(&mut h, W1, 7, &hidden), W1), [Outbound::Refused { req: 10, reason: Refusal::Missing }]);
-    assert!(h.s.next_due().is_none());
-    let landed = h.land();
-    assert!(pending(&landed, W1) && pending(&landed, W2));
-    assert_eq!(page(&mut h, W1, None, 1).0[0].event.id, id(1));
-    assert!(matches!(sent(&acquire(&mut h, W2, 7, &hidden), W2).as_slice(), [Outbound::Claimed { .. }]));
-}
-
-#[test]
 fn claiming_a_candidate_checks_the_join_and_the_exact_registration_after_id_reuse() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     join(&mut h, W1);
     h.call(W1, Call::Join { req: 6, worker: wid(W1), channel: None, types: vec![9], lease_ms: 20, dispatch: false });
     h.produce(P, work("a").with_id(id(1)));
@@ -168,7 +146,7 @@ fn claiming_a_candidate_checks_the_join_and_the_exact_registration_after_id_reus
 
 #[test]
 fn a_connection_body_limit_skips_large_candidates_and_refuses_both_claims_before_occupancy() {
-    let mut h = H::durable(false).cast();
+    let mut h = H::new().cast();
     h.close(W1, &[]);
     h.step(|state| state.open_with_body_limit(W1, hello(Role::Work, 2), 2));
     join(&mut h, W1);
@@ -176,9 +154,6 @@ fn a_connection_body_limit_skips_large_candidates_and_refuses_both_claims_before
     for (index, bytes) in [(1, 3), (2, 2), (3, 5), (4, 0), (5, 4)] {
         h.produce(P, Envelope::claimable(ch("a"), 1, Bytes::from(vec![0; bytes])).with_id(id(index)));
     }
-    h.land_in(1, 1000);
-    h.s.release_cache(0);
-    assert!(h.slot(id(1)).unwrap().cold());
     let (all, more) = page(&mut h, W2, None, 10);
     assert_eq!(all.len(), 5);
     assert!(!more);

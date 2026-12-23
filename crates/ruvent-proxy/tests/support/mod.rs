@@ -66,7 +66,7 @@ pub async fn engines(count: usize) -> (Vec<Engine>, Arc<Local>, Servers) {
     let mut engines = Vec::new();
     let mut names = Vec::new();
     for index in 0..count {
-        let engine = Engine::volatile(EngineConfig::default()).await;
+        let engine = Engine::start(EngineConfig::default()).await;
         local.insert(format!("s{index}"), engine.clone());
         engines.push(engine);
         names.push(format!("s{index}"));

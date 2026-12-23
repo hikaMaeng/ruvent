@@ -8,24 +8,13 @@
 
 use ruvent::envelope::codec::{self, Layout};
 use ruvent::WorkerId;
-use ruvent::{
-    connect, delete_outcome, Assignment, Bytes, Channel, Client, DeleteFailure, Durability, Engine, EngineConfig, Envelope, EventId, Hello, Inbox, Incoming, Methods, Recovered, SegmentLog,
-    SERVER_TYPE,
-};
-use std::path::PathBuf;
+use ruvent::{connect, delete_outcome, Assignment, Bytes, Channel, Client, DeleteFailure, Engine, EngineConfig, Envelope, EventId, Hello, Inbox, Incoming, Methods, SERVER_TYPE};
 use std::time::Duration;
 
 /// Each test worker's uuid: what its claims name (never nil).
 pub const WORKER: WorkerId = [0x5A; 16];
 pub const OTHER: WorkerId = [0x5B; 16];
 pub const PROXY_WORKER: WorkerId = [0x5E; 16];
-
-fn scratch(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("ruvent-accept-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
-    directory.join("journal")
-}
 
 /// A test channel: a UUIDv7-shaped id derived from a label, the same every time.
 pub fn ch(label: &str) -> Channel {
@@ -76,7 +65,7 @@ async fn roles(engine: &Engine, credential: &str) -> ((Client, Inbox), (Client, 
 /// > 5. 이벤트 삭제(아직 대기열에 있어야함) 이미 발송되거나 착수되면 발송용 삭제 실패 이벤트 등록. 성공시에도 발송용 성공이벤트 등록
 #[tokio::test]
 async fn deletion_removes_only_a_waiting_event_and_always_announces_its_outcome() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, _), (worker, mut assignments), (observer, mut inbox)) = roles(&engine, "svc").await;
     observer.subscribe(ch("results"), None).await.unwrap();
     let worker_join = worker.join(WORKER, Some(ch("work")), Vec::new(), Duration::from_secs(30), false).await.unwrap();
@@ -103,7 +92,7 @@ async fn deletion_removes_only_a_waiting_event_and_always_announces_its_outcome(
 /// > 3. 완료보고(큐에서 지움)
 #[tokio::test]
 async fn a_claim_carries_the_attempt_and_the_time_out_the_worker_chose_and_completion_removes_it() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, _), (worker, _), (observer, _)) = roles(&engine, "svc").await;
     let (_, id) = producer.register(work()).await.unwrap();
     let before = engine.uptime();
@@ -119,7 +108,7 @@ async fn a_claim_carries_the_attempt_and_the_time_out_the_worker_chose_and_compl
 /// > 6. 하지만 등록, 착수, 완료는 멱등을 보장해야한다.
 #[tokio::test(start_paused = true)]
 async fn registration_claim_and_completion_are_idempotent_and_a_reclaimed_event_keeps_its_id() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, _), (worker, mut assignments), (observer, _)) = roles(&engine, "svc").await;
     // Registration: the same id and content again is not a second event.
     let event = work().with_id(EventId::new_v7());
@@ -150,7 +139,7 @@ async fn registration_claim_and_completion_are_idempotent_and_a_reclaimed_event_
 /// > 6. 재시도 카운트가 늘어난 대기 이벤트의 처리 역시 워커가 착수하고 처리함. 일정 재시도 횟수가 넘어가면 그냥 완료처리하고 새로운 이벤트를 등록할지 실패용 이벤트보고를 할지 말지도 전부 해당 이벤트를 처리할 워커 내부로직으로 해결
 #[tokio::test]
 async fn a_failure_is_a_completion_and_what_follows_is_new_events_the_worker_chose() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, _), (worker, mut assignments), (observer, mut inbox)) = roles(&engine, "svc").await;
     observer.subscribe(ch("failures"), None).await.unwrap();
     observer.subscribe(ch("retry"), None).await.unwrap();
@@ -174,7 +163,7 @@ async fn a_failure_is_a_completion_and_what_follows_is_new_events_the_worker_cho
 /// > 두개가 맞아야 실패처리를 해주면서 이벤트에서 착수 uuid를 제거하고 실패카운트를 올리는것으로 다른 워커가 착수할 수 있게 해주는거지
 #[tokio::test]
 async fn a_claim_is_the_event_and_the_worker_uuid_and_a_matching_failure_report_frees_it_for_another_worker() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, _), (worker, _), (observer, _)) = roles(&engine, "svc").await;
     let (other, _) = connect(&engine, Hello::worker("svc"), 64).await.unwrap();
     let (_, id) = producer.register_committed(work()).await.unwrap();
@@ -208,7 +197,7 @@ async fn a_claim_is_the_event_and_the_worker_uuid_and_a_matching_failure_report_
 /// > ID가 같은 이벤트는 등록될 수 없고 ID는 영원히 고유하지 않아도 충분하지만 비용이 저렴한 UUID7 등을 쓰는 것이 성능에 문제가 없다면 사용한다.
 #[tokio::test]
 async fn an_active_id_is_not_registered_twice_ids_are_uuidv7_and_a_departed_id_may_return() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, mut producer_inbox), (worker, _), (observer, _)) = roles(&engine, "svc").await;
     let (_, id) = producer.register_committed(work()).await.unwrap();
     assert_eq!(id.0[6] >> 4, 7, "a UUIDv7");
@@ -226,7 +215,7 @@ async fn an_active_id_is_not_registered_twice_ids_are_uuidv7_and_a_departed_id_m
 /// > 발송 전용큐를 운영하는것도 방법이다. 접수해서 처리할 이벤트큐와 발송전용큐를 따로 운영한다면 발송큐에 있는건 그 시점에 발송해줘야할 연결된 클라이언트(직접 혹은 프록시) 등에게 발송하는 것으로 큐에서 지워질것이다.
 #[tokio::test]
 async fn a_dispatch_event_goes_to_whoever_is_connected_at_that_moment_and_is_gone() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (sender, _) = connect(&engine, Hello::producer("svc"), 64).await.unwrap();
     let (early, mut early_inbox) = connect(&engine, Hello::observer("svc"), 64).await.unwrap();
     let (late, mut late_inbox) = connect(&engine, Hello::observer("svc"), 64).await.unwrap();
@@ -237,35 +226,32 @@ async fn a_dispatch_event_goes_to_whoever_is_connected_at_that_moment_and_is_gon
     assert!(backlog.notices.is_empty() && quiet(&mut late_inbox).await, "sent once to who was there, kept nowhere");
 }
 
-/// > 저널링은 메소드가 아니다. 서버는 저널링을 유지하고 비정상적, 정상적 종료 후 다시 재기동할 때 미처리 이벤트를 메모리에 로드하기 위한 목적을 최우선으로 저널링을 운영한다. 그외에는 서버 설정에 따라 특정 채널이나 이벤트를 일정 단위로 모아 스냅샷화하여 저장한다. 이런 기능은 메소드가 아니다.
+/// > 비정상 종료후 재시작시에 기존의 모든 작업은 잊어버린다 정도가 가장 나은게 아닐까 생각해
+/// > 차라리 완전히 제거해버리고 더욱 런타임 안정성과 성능을 높이는것에 집중해줘
 #[test]
-fn unprocessed_events_come_back_after_a_normal_stop_and_after_a_crash() {
+fn a_restart_forgets_every_event_after_a_normal_stop_and_after_a_crash() {
     for crash in [false, true] {
-        let path = scratch(if crash { "crash" } else { "stop" });
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let (journal, recovered) = SegmentLog::open(&path).unwrap();
-            let engine = Engine::start(EngineConfig { durability: Durability::Strict, ..EngineConfig::default() }, journal, recovered).await.unwrap();
+        let before = runtime.block_on(async {
+            let engine = Engine::start(EngineConfig::default()).await;
             let ((producer, _), (worker, _), _) = roles(&engine, "svc").await;
-            for _ in 0..3 {
-                producer.register_committed(work()).await.unwrap();
-            }
-            let (_, done) = producer.register_committed(work()).await.unwrap();
-            worker.claim(done, WORKER, Duration::from_secs(5)).await.unwrap();
-            let seq = worker.complete(done, WORKER, Vec::new()).await.unwrap();
-            worker.committed(seq).await.unwrap();
+            producer.register_committed(work()).await.unwrap();
+            let (_, held) = producer.register_committed(work()).await.unwrap();
+            worker.claim(held, WORKER, Duration::from_secs(60)).await.unwrap();
             if !crash {
-                drop((producer, worker));
                 engine.shutdown().await.unwrap();
             }
+            engine.server_id()
         });
+        // In the crash case nothing was told to stop: every task is dropped where it was.
         drop(runtime);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let (journal, recovered) = SegmentLog::open(&path).unwrap();
-            let engine = Engine::start(EngineConfig::default(), journal, recovered).await.unwrap();
+            let engine = Engine::start(EngineConfig::default()).await;
             let (observer, _) = connect(&engine, Hello::observer("svc"), 64).await.unwrap();
-            assert_eq!(observer.subscribe(ch("work"), None).await.unwrap().notices.len(), 3, "crash={crash}: the three unprocessed events, not the completed one");
+            let stats = observer.stats().await.unwrap();
+            assert_eq!((stats.waiting, stats.claimed), (0, 0), "crash={crash}");
+            assert_ne!(engine.server_id(), before, "crash={crash}: whoever keeps the record can tell that the server started over");
         });
     }
 }
@@ -275,7 +261,7 @@ fn unprocessed_events_come_back_after_a_normal_stop_and_after_a_crash() {
 /// > 특히 서버나 클라이언트를 특정하지 않기 때문에 큰 내용은 필요없다
 #[tokio::test]
 async fn one_small_envelope_carries_id_channel_failures_and_the_attempt_for_both_kinds() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (producer, _) = connect(&engine, Hello::producer("svc"), 64).await.unwrap();
     let (worker, _) = connect(&engine, Hello::worker("svc"), 64).await.unwrap();
     let (observer, mut inbox) = connect(&engine, Hello::observer("svc"), 64).await.unwrap();
@@ -302,7 +288,7 @@ async fn one_small_envelope_carries_id_channel_failures_and_the_attempt_for_both
 /// > 변하지 않는 원칙중에 하나는 이벤트는 반드시 하나의 워커가 가져간다는것이다. 혹은 발송되거나. 만약 둘이상의 워커나 프로세스에 할당되어야하면 이벤트 자체를 여러개 발급해야해.
 #[tokio::test]
 async fn of_many_workers_racing_for_one_event_exactly_one_takes_it() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (producer, _) = connect(&engine, Hello::producer("svc"), 64).await.unwrap();
     let (_, id) = producer.register_committed(work()).await.unwrap();
     let mut racers = Vec::new();
@@ -321,7 +307,7 @@ async fn of_many_workers_racing_for_one_event_exactly_one_takes_it() {
 /// > 그저 메소드로 이벤트 등록, 채널 수신, 이벤트착수, 이벤트 완료 라는 기능을 제공해줄 뿐이고 다 자기에게 달라붙은 클라이언트일뿐이야. 인프로세스 워커조차 메소드로 호출하고 통신층을 안거칠 뿐인거지
 #[tokio::test]
 async fn any_program_may_open_any_role_and_the_server_never_asks_what_it_is() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     // A "client", a "worker" and a "proxy" credential each open every role the same way.
     let ((client, _), (_, _), (_, _)) = roles(&engine, "client").await;
     let ((_, _), (worker, mut assigned), (_, _)) = roles(&engine, "worker").await;
@@ -339,40 +325,10 @@ async fn any_program_may_open_any_role_and_the_server_never_asks_what_it_is() {
     assert_eq!(assignment(&mut assigned).await.event.id, again);
 }
 
-/// > 매우 섬세하게 사이사이 사소한 로직도 귀찮다고 가장 안전하고 무거운 구현을 하면 안된다.
-/// > 내가 바라는 이벤트 서버는 엄청 고가용성을 원하고 있어
-#[tokio::test]
-async fn a_claim_does_not_wait_for_the_disk_even_under_strict() {
-    /// Lets the first `good` writes through; every later write never finishes.
-    struct Stuck {
-        good: u32,
-    }
-    #[ruvent::async_trait]
-    impl ruvent::Journal for Stuck {
-        async fn append(&mut self, _: ruvent::Batch) -> std::io::Result<ruvent::Written> {
-            if self.good > 0 {
-                self.good -= 1;
-                return Ok(ruvent::Written::default());
-            }
-            std::future::pending().await
-        }
-    }
-    // The startup write and the registration's write pass; then the disk is stuck.
-    let engine = Engine::start(EngineConfig { durability: Durability::Strict, ..EngineConfig::default() }, Stuck { good: 2 }, Recovered::default()).await.unwrap();
-    let ((producer, _), (worker, _), _) = roles(&engine, "svc").await;
-    let (_, id) = producer.register_committed(work()).await.unwrap();
-    let claimed = tokio::time::timeout(Duration::from_secs(2), worker.claim(id, WORKER, Duration::from_secs(30))).await;
-    assert!(matches!(claimed, Ok(Ok(_))), "the disk is stuck and the claim is answered anyway");
-    // A registration's acknowledgement now waits for the stuck disk, as it must.
-    let (seq, _) = producer.register(work()).await.unwrap();
-    let acknowledged = tokio::time::timeout(Duration::from_millis(80), producer.committed(seq)).await;
-    assert!(acknowledged.is_err());
-}
-
 /// > 나는 초 고성능 이벤트 서버를 통해 이벤트가 들어차고 신속하게 비워지는걸 원해.
 #[tokio::test]
 async fn an_open_window_takes_work_as_it_arrives_without_a_request_per_event() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let ((producer, _), (worker, mut assignments), (observer, _)) = roles(&engine, "svc").await;
     let worker_join = worker.join(WORKER, Some(ch("work")), Vec::new(), Duration::from_secs(30), false).await.unwrap();
     worker.window(worker_join, 64, 0).await.unwrap();
@@ -392,7 +348,7 @@ async fn an_open_window_takes_work_as_it_arrives_without_a_request_per_event() {
 /// > 헌데 고성능 이벤트서버는 모든 이벤트 수신에 대해 수신완료 반송을 하지 않는다.
 #[tokio::test]
 async fn registrations_are_not_answered_one_by_one_but_acknowledged_cumulatively() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let (producer, mut inbox) = connect(&engine, Hello::producer("svc"), 64).await.unwrap();
     let mut last = 0;
     for _ in 0..100 {
@@ -403,22 +359,32 @@ async fn registrations_are_not_answered_one_by_one_but_acknowledged_cumulatively
 }
 
 /// > 거절은 안보내. 그런것들은 전부 부하를 일으켜 … 모든 부하를 클라이언트로 옮겨야 서버가 고가용상태가 된다.
+/// > 매우 섬세하게 사이사이 사소한 로직도 귀찮다고 가장 안전하고 무거운 구현을 하면 안된다.
+/// > 내가 바라는 이벤트 서버는 엄청 고가용성을 원하고 있어
+///
+/// With nothing on disk, taking everything would end the server. What does
+/// not fit is dropped and counted; no producer is held up, and the refusals
+/// are not answered: one notice per connection, however many there are.
 #[tokio::test]
-async fn a_full_server_refuses_nothing_and_holds_up_no_producer() {
+async fn a_full_server_stays_up_holds_up_no_producer_and_answers_no_refusal_one_by_one() {
     let memory = ruvent::MemoryConfig { limit: Some(40_000), slot_bytes: 1_000, ..ruvent::MemoryConfig::default() };
-    let engine = Engine::volatile(EngineConfig { memory, ..EngineConfig::default() }).await;
-    let (producer, mut inbox) = connect(&engine, Hello::producer("svc"), 64).await.unwrap();
-    let (observer, _) = connect(&engine, Hello::observer("svc"), 64).await.unwrap();
+    let engine = Engine::start(EngineConfig { memory, ..EngineConfig::default() }).await;
+    let ((producer, mut inbox), (worker, _), (observer, _)) = roles(&engine, "svc").await;
     let mut last = 0;
-    for _ in 0..40 {
+    for _ in 0..500 {
         last = producer.register(work()).await.unwrap().0;
     }
-    producer.committed(last).await.unwrap();
-    // Past the memory limit: still applied and acknowledged, and nobody is told to hold (plan 9.15).
-    let (more, _) = producer.register(work()).await.unwrap();
-    producer.committed(more).await.unwrap();
-    assert!(quiet(&mut inbox).await, "no refusal, no pause: a producer is never held up by the server");
+    tokio::time::timeout(Duration::from_secs(5), producer.committed(last)).await.expect("never held up").unwrap();
+    assert!(matches!(next(&mut inbox).await, Incoming::Fault { kind: ruvent::FaultKind::Overloaded, .. }));
+    assert!(quiet(&mut inbox).await, "one notice for all of them");
     let stats = observer.stats().await.unwrap();
-    assert_eq!(stats.waiting, 41, "every registration was applied");
-    assert!(stats.memory_used >= stats.memory_limit, "the limit was passed: {} of {}", stats.memory_used, stats.memory_limit);
+    assert!(stats.waiting > 0 && stats.memory_used <= stats.memory_budget, "{} of {}", stats.memory_used, stats.memory_budget);
+    assert_eq!(stats.waiting + stats.counters.overloaded, 500, "each one was taken or counted");
+    // Work goes on, and makes room.
+    let (watcher, _) = connect(&engine, Hello::observer("svc"), 64).await.unwrap();
+    let first = watcher.subscribe(ch("work"), None).await.unwrap().notices[0].id;
+    worker.claim(first, WORKER, Duration::from_secs(30)).await.unwrap();
+    worker.committed(worker.complete(first, WORKER, Vec::new()).await.unwrap()).await.unwrap();
+    producer.register_committed(work()).await.unwrap();
+    assert_eq!(observer.stats().await.unwrap().waiting, stats.waiting, "the freed room was used");
 }

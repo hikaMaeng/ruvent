@@ -1,55 +1,9 @@
-//! Journals that can be held, failed or watched, and small helpers.
+//! Small helpers.
 
-use ruvent::{async_trait, connect, Batch, Bytes, Channel, Client, Engine, Envelope, Hello, Inbox, Incoming, Journal, WorkerId, Written};
-use std::io;
+use ruvent::{connect, Bytes, Channel, Client, Engine, Envelope, Hello, Inbox, Incoming, WorkerId};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
-
-/// Writes only when a permit is released, and remembers what it wrote.
-#[derive(Clone)]
-pub struct Gate {
-    pub written: Arc<Mutex<Vec<Batch>>>,
-    pub permits: Arc<Semaphore>,
-}
-
-impl Gate {
-    /// One permit is there for the startup write.
-    pub fn new() -> Self {
-        Gate { written: Arc::default(), permits: Arc::new(Semaphore::new(1)) }
-    }
-
-    pub fn release(&self, writes: usize) {
-        self.permits.add_permits(writes);
-    }
-}
-
-#[async_trait]
-impl Journal for Gate {
-    async fn append(&mut self, batch: Batch) -> io::Result<Written> {
-        self.permits.acquire().await.map_err(io::Error::other)?.forget();
-        self.written.lock().unwrap().push(batch);
-        Ok(Written::default())
-    }
-}
-
-/// Fails every write after the first `good`.
-pub struct Failing {
-    pub good: u32,
-}
-
-#[async_trait]
-impl Journal for Failing {
-    async fn append(&mut self, _batch: Batch) -> io::Result<Written> {
-        if self.good == 0 {
-            return Err(io::Error::other("disk on fire"));
-        }
-        self.good -= 1;
-        Ok(Written::default())
-    }
-}
 
 pub fn scratch(name: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -90,8 +44,6 @@ pub async fn observer(engine: &Engine) -> (Client, Inbox) {
 /// Each test worker's uuid: what its claims name (never nil).
 pub const WORKER: WorkerId = [0x5A; 16];
 pub const OTHER: WorkerId = [0x5B; 16];
-pub const CLAIMER: WorkerId = [0x5C; 16];
-pub const TAKER: WorkerId = [0x5D; 16];
 
 /// How long "nothing arrives" is watched for. Only for asserting absence.
 pub const QUIET: Duration = Duration::from_millis(80);

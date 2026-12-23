@@ -133,40 +133,15 @@ impl Decoder {
         Ok(body)
     }
 
-    /// The event head of a `FollowUp` (payload empty), read without
-    /// consuming the record.
-    pub fn follow_up(&self, record: &RawRecord) -> Result<Envelope, ProtocolError> {
-        if record.tag != FOLLOW_UP {
-            return Err(ProtocolError::WrongDirection(record.tag));
-        }
-        let mut reader = Reader::new(&record.head);
-        let event = self.event(&mut reader, Layout::Request)?;
-        reader.finish()?;
-        Ok(event)
-    }
-
-    /// Finishes a follow-up whose body the caller received separately. The
-    /// returned index pairs that body with its envelope in the final completion.
-    /// The caller retains the bodies until all records of that completion arrive.
-    pub fn decode_streamed_follow_up(&mut self, record: &RawRecord, received_len: u32) -> Result<(u32, Option<Message>), ProtocolError> {
-        self.admit(record)?;
-        let event = self.follow_up(record)?;
-        if received_len != record.body_len {
-            return Err(ProtocolError::Malformed(Malformed::Short));
-        }
-        self.push_follow_up(event)
-    }
-
-    fn push_follow_up(&mut self, event: Envelope) -> Result<(u32, Option<Message>), ProtocolError> {
+    fn push_follow_up(&mut self, event: Envelope) -> Result<Option<Message>, ProtocolError> {
         let Some(Gather::Complete { follow_ups, left, .. }) = &mut self.gather else { return Err(ProtocolError::WrongDirection(FOLLOW_UP)) };
-        let position = follow_ups.len() as u32;
         follow_ups.push(event);
         *left -= 1;
         if *left > 0 {
-            return Ok((position, None));
+            return Ok(None);
         }
         let Some(Gather::Complete { seq, id, worker, follow_ups, .. }) = self.gather.take() else { return Err(ProtocolError::WrongDirection(FOLLOW_UP)) };
-        Ok((position, Some(Message::Call(Call::Complete { seq, id, worker, follow_ups }))))
+        Ok(Some(Message::Call(Call::Complete { seq, id, worker, follow_ups })))
     }
 
     /// Decodes one admitted record whose body is `body`. `None`: a record of
@@ -292,7 +267,7 @@ impl Decoder {
             }
             FOLLOW_UP => {
                 let event = self.carried(reader, Layout::Request, record, body)?;
-                return self.push_follow_up(event).map(|(_, message)| message);
+                return self.push_follow_up(event);
             }
             EXTEND => {
                 let id = reader.id()?;

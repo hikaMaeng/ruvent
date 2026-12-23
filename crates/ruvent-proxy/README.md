@@ -7,7 +7,7 @@
 
 ## 범위
 
-이벤트 서버는 프로토콜 하나만 말한다. TCP 위의 ruvent wire(v6)다. 프록시와 워커 서버는 SDK(`ruvent-client`)로 그 프로토콜만 써서 붙는다. 클라이언트는 이벤트 서버에 직접 붙지 않는다.
+이벤트 서버는 프로토콜 하나만 말한다. TCP 위의 ruvent wire(v7)다. 프록시와 워커 서버는 SDK(`ruvent-client`)로 그 프로토콜만 써서 붙는다. 클라이언트는 이벤트 서버에 직접 붙지 않는다.
 
 그 밖은 전부 프록시 프로그램의 것이다. 이 크레이트는 어느 것도 정하지 않는다.
 
@@ -86,4 +86,4 @@ while let Some(event) = events.recv().await {
 [`Member::subscribe`]: src/fanout/mod.rs
 [`Health`]: src/health/mod.rs
 
-TCP만 쓰는 앱은 Cargo.toml에서 `ruvent-proxy` 의존성에 `default-features = false`를 지정하면 엔진과 저널을 빌드하지 않는다. 프로세스 안에서 `Local`로 엔진에 연결할 때는 기본 기능인 `local`을 켠다.
+TCP만 쓰는 앱은 Cargo.toml에서 `ruvent-proxy` 의존성에 `default-features = false`를 지정하면 엔진을 빌드하지 않는다. 프로세스 안에서 `Local`로 엔진에 연결할 때는 기본 기능인 `local`을 켠다.

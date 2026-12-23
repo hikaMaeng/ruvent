@@ -13,7 +13,7 @@
 //! | key | none: one set per engine |
 //! | scope | the engine's ledger task writes; anyone holding the `Arc` reads |
 //! | lifetime | the engine's run; never reset |
-//! | bound | fixed: fourteen `u64` counters |
+//! | bound | fixed: eleven `u64` counters |
 //! | cleared by | nobody (monotonic) |
 //!
 //! [`EngineConfig::profile`]: super::config::EngineConfig::profile
@@ -23,22 +23,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The counters the ledger adds to. Read them with [`LedgerProfile::read`].
 #[derive(Debug, Default)]
 pub struct LedgerProfile {
-    /// Waiting in `select!`: nothing received, landed, read or due.
+    /// Waiting in `select!`: nothing received or due.
     pub idle_ns: AtomicU64,
     /// A received batch applied to `State`: `begin`, then every op.
     pub state_ns: AtomicU64,
     /// `State::take` after a received batch.
     pub take_ns: AtomicU64,
     /// `route` after a received batch: sends handed to connection buffers,
-    /// records queued for the journal, connections that could not take a send closed.
+    /// connections that could not take a send closed.
     pub route_ns: AtomicU64,
-    /// A journal flight landed: gated sends released, the next batch's state.
-    pub landed_ns: AtomicU64,
     /// The wheel's earliest time came: lease ends, delays, their routing.
     pub due_ns: AtomicU64,
-    /// Payload reads, checkpoint answers, chores, and their routing.
-    pub other_ns: AtomicU64,
-    /// After every wake: checkpoint tending, launching the next flight, the gauge.
+    /// After every wake: the gauge.
     pub upkeep_ns: AtomicU64,
     /// Times `select!` returned.
     pub wakes: AtomicU64,
@@ -48,10 +44,8 @@ pub struct LedgerProfile {
     pub ops: AtomicU64,
     /// The largest received batch.
     pub batch_max: AtomicU64,
-    /// Sends `route` handled, from every caller (handed or held).
+    /// Sends `route` handled, from every caller.
     pub sends: AtomicU64,
-    /// Journal flights launched.
-    pub flights: AtomicU64,
 }
 
 /// One reading of [`LedgerProfile`]: plain numbers.
@@ -61,16 +55,13 @@ pub struct LedgerTimes {
     pub state_ns: u64,
     pub take_ns: u64,
     pub route_ns: u64,
-    pub landed_ns: u64,
     pub due_ns: u64,
-    pub other_ns: u64,
     pub upkeep_ns: u64,
     pub wakes: u64,
     pub batches: u64,
     pub ops: u64,
     pub batch_max: u64,
     pub sends: u64,
-    pub flights: u64,
 }
 
 impl LedgerProfile {
@@ -83,16 +74,13 @@ impl LedgerProfile {
             state_ns: get(&self.state_ns),
             take_ns: get(&self.take_ns),
             route_ns: get(&self.route_ns),
-            landed_ns: get(&self.landed_ns),
             due_ns: get(&self.due_ns),
-            other_ns: get(&self.other_ns),
             upkeep_ns: get(&self.upkeep_ns),
             wakes: get(&self.wakes),
             batches: get(&self.batches),
             ops: get(&self.ops),
             batch_max: get(&self.batch_max),
             sends: get(&self.sends),
-            flights: get(&self.flights),
         }
     }
 }
@@ -100,7 +88,7 @@ impl LedgerProfile {
 impl LedgerTimes {
     /// Every bucket but `idle_ns`.
     pub fn busy_ns(&self) -> u64 {
-        self.state_ns + self.take_ns + self.route_ns + self.landed_ns + self.due_ns + self.other_ns + self.upkeep_ns
+        self.state_ns + self.take_ns + self.route_ns + self.due_ns + self.upkeep_ns
     }
 
     /// What happened between `earlier` and this reading. `batch_max` is kept
@@ -111,16 +99,13 @@ impl LedgerTimes {
             state_ns: self.state_ns - earlier.state_ns,
             take_ns: self.take_ns - earlier.take_ns,
             route_ns: self.route_ns - earlier.route_ns,
-            landed_ns: self.landed_ns - earlier.landed_ns,
             due_ns: self.due_ns - earlier.due_ns,
-            other_ns: self.other_ns - earlier.other_ns,
             upkeep_ns: self.upkeep_ns - earlier.upkeep_ns,
             wakes: self.wakes - earlier.wakes,
             batches: self.batches - earlier.batches,
             ops: self.ops - earlier.ops,
             batch_max: self.batch_max,
             sends: self.sends - earlier.sends,
-            flights: self.flights - earlier.flights,
         }
     }
 }

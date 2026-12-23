@@ -88,7 +88,7 @@ fn codec_checks_shape_and_preflights_the_whole_batch() {
 /// original fan-out without re-evaluating the output gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_complete_replays_the_committed_fan_out_and_joins_once() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (shutdown, stopped) = oneshot::channel();
@@ -179,7 +179,7 @@ fn retry(error: Error) -> Retry {
 async fn invalid_batch_completes_into_a_claimable_dead_letter_without_partially_emitting() {
     use ruvent_client::link::Local;
 
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let connector = Arc::new(Local::new());
     connector.insert("fixture", engine.clone());
     let servers = Servers::new(["fixture"]);
@@ -282,7 +282,7 @@ impl Executor for OccupiedExecutors {
 async fn tcp_transition_slots_clear_while_body_and_gate_executors_are_occupied() {
     use ruvent_graph::ExecutionStep;
 
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (shutdown, stopped) = oneshot::channel();

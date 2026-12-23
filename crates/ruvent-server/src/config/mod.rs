@@ -3,8 +3,6 @@
 //! ```json
 //! {
 //!   "listen": "127.0.0.1:7400",
-//!   "journal": "data/journal",
-//!   "durability": "strict",
 //!   "credentials": [
 //!     { "name": "workers", "token": "…", "methods": ["claim", "complete", "register_dispatch"] },
 //!     { "name": "ops", "token": "…", "methods": ["operate"] }
@@ -15,15 +13,14 @@
 //! ```
 //!
 //! Everything but `listen` and `credentials` has a default, and every
-//! default is the engine's or the server's own (plan chapter 8). `journal`
-//! absent means nothing is written to disk. A credential without `methods`
+//! default is the engine's or the server's own (plan chapter 8). A credential without `methods`
 //! may use all eight. A grant is methods and nothing narrower; channels and
 //! types appear nowhere but in the snapshot's choice (plan 9.15). The
 //! sections and their keys are in the crate's README.
 
 use crate::connection::socket::Keepalive;
 use crate::connection::{Credentials, ServerOptions};
-use ruvent::{Durability, EngineConfig, EventId, Grant, Grants, MemoryConfig, Method, ProducerConfig, SnapshotConfig, StorageConfig};
+use ruvent::{EngineConfig, Grant, Grants, MemoryConfig, Method, ProducerConfig, SnapshotConfig};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -34,15 +31,6 @@ use std::time::Duration;
 pub struct Config {
     /// Address to listen on, `host:port`.
     pub listen: String,
-    /// The segment log's directory. Absent: volatile, nothing survives a restart.
-    #[serde(default)]
-    pub journal: Option<PathBuf>,
-    /// `"scheduled"` (default) or `"strict"`.
-    #[serde(default)]
-    pub durability: Option<String>,
-    /// This server's id in `Welcome`, a UUID. Absent: a fresh one at every start.
-    #[serde(default)]
-    pub server_id: Option<String>,
     pub credentials: Vec<CredentialConfig>,
     #[serde(default)]
     pub engine: EngineJson,
@@ -50,8 +38,6 @@ pub struct Config {
     pub producers: ProducersJson,
     #[serde(default)]
     pub memory: MemoryJson,
-    #[serde(default)]
-    pub storage: StorageJson,
     #[serde(default)]
     pub connection: ConnectionJson,
     #[serde(default)]
@@ -79,8 +65,6 @@ pub struct EngineJson {
     /// owner empties it as it fills and bounds what it holds in bytes (`connection.unsent`).
     pub outbound: Option<usize>,
     pub backlog_page: Option<usize>,
-    /// S2.
-    pub ack_every: Option<u64>,
     /// S20: a closed connection's written assignments are due this long after the close.
     pub reconnect_grace_ms: Option<u64>,
     /// S10.
@@ -106,26 +90,8 @@ pub struct MemoryJson {
     pub limit: Option<u64>,
     pub reserve: Option<f64>,
     pub high_watermark: Option<f64>,
-    pub release: Option<f64>,
     pub slot_bytes: Option<u64>,
     pub depth_target: Option<u64>,
-}
-
-/// S3, S4, S6.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StorageJson {
-    pub segment_bytes: Option<u64>,
-    pub relocate_at: Option<f64>,
-    pub checkpoint_slice: Option<usize>,
-    pub checkpoint_tail_multiple: Option<u64>,
-    pub checkpoint_tail_cap: Option<u64>,
-    pub disk_reserve_segments: Option<u64>,
-    pub disk_reserve: Option<f64>,
-    pub disk_capacity: Option<u64>,
-    pub read_ahead: Option<usize>,
-    pub max_reads: Option<usize>,
-    pub checkpoint_queue: Option<usize>,
 }
 
 /// `ServerOptions`.
@@ -143,7 +109,6 @@ pub struct ConnectionJson {
     pub unsent: Option<u64>,
     /// S20: the deadline of a staged close.
     pub close_ms: Option<u64>,
-    pub spool_piece: Option<usize>,
     pub batch: Option<usize>,
     /// S13.
     #[serde(default)]
@@ -205,14 +170,6 @@ impl Config {
         serde_json::from_str(text).map_err(|error| format!("configuration: {error}"))
     }
 
-    fn durability(&self) -> Result<Durability, String> {
-        match self.durability.as_deref() {
-            None | Some("scheduled") => Ok(Durability::Scheduled),
-            Some("strict") => Ok(Durability::Strict),
-            Some(other) => Err(format!("durability {other:?}: expected \"scheduled\" or \"strict\"")),
-        }
-    }
-
     fn grants(&self) -> Result<Grants, String> {
         if self.credentials.is_empty() {
             return Err("at least one credential is needed, or nobody can connect".into());
@@ -255,10 +212,6 @@ impl Config {
             }
             config
         });
-        let server_id = match &self.server_id {
-            Some(text) => Some(text.parse::<EventId>().map_err(|error| format!("server_id {text:?}: {error}"))?.0),
-            None => None,
-        };
         let engine = &self.engine;
         let p = &self.producers;
         let producers = ProducerConfig {
@@ -273,36 +226,16 @@ impl Config {
             limit: m.limit.or(d.limit),
             reserve: fraction("memory.reserve", m.reserve, d.reserve)?,
             high_watermark: fraction("memory.high_watermark", m.high_watermark, d.high_watermark)?,
-            release: fraction("memory.release", m.release, d.release)?,
             slot_bytes: m.slot_bytes.unwrap_or(d.slot_bytes),
             depth_target: m.depth_target.unwrap_or(d.depth_target),
-        };
-        let s = &self.storage;
-        let t = &defaults.storage;
-        let storage = StorageConfig {
-            segment_bytes: s.segment_bytes.unwrap_or(t.segment_bytes),
-            relocate_at: fraction("storage.relocate_at", s.relocate_at, t.relocate_at)?,
-            checkpoint_slice: s.checkpoint_slice.unwrap_or(t.checkpoint_slice),
-            checkpoint_tail_multiple: s.checkpoint_tail_multiple.unwrap_or(t.checkpoint_tail_multiple),
-            checkpoint_tail_cap: s.checkpoint_tail_cap.unwrap_or(t.checkpoint_tail_cap),
-            disk_reserve_segments: s.disk_reserve_segments.unwrap_or(t.disk_reserve_segments),
-            disk_reserve: fraction("storage.disk_reserve", s.disk_reserve, t.disk_reserve)?,
-            disk_capacity: s.disk_capacity.or(t.disk_capacity),
-            preallocate: t.preallocate,
-            read_ahead: s.read_ahead.unwrap_or(t.read_ahead),
-            max_reads: s.max_reads.unwrap_or(t.max_reads),
-            checkpoint_queue: s.checkpoint_queue.unwrap_or(t.checkpoint_queue),
         };
         Ok(EngineConfig {
             batch_max: engine.batch_max.unwrap_or(defaults.batch_max),
             inbox: engine.inbox.unwrap_or(defaults.inbox),
             outbound: engine.outbound.unwrap_or(defaults.outbound),
             backlog_page: engine.backlog_page.unwrap_or(defaults.backlog_page),
-            durability: self.durability()?,
             grants: Some(self.grants()?),
             snapshot,
-            server_id,
-            ack_every: engine.ack_every.unwrap_or(defaults.ack_every),
             producers,
             reconnect_grace: ms(engine.reconnect_grace_ms, defaults.reconnect_grace),
             max_follow_ups: engine.max_follow_ups.unwrap_or(defaults.max_follow_ups),
@@ -310,7 +243,6 @@ impl Config {
             stats_top: engine.stats_top.unwrap_or(defaults.stats_top),
             // The server has no way to read the counters out yet (`Engine::ledger_profile`).
             profile: defaults.profile,
-            storage,
         })
     }
 
@@ -336,7 +268,6 @@ impl Config {
                 retries: k.retries.unwrap_or(defaults.keepalive.retries),
                 user_timeout: ms(k.user_timeout_ms, defaults.keepalive.user_timeout),
             },
-            spool_piece: c.spool_piece.unwrap_or(defaults.spool_piece),
             batch: c.batch.unwrap_or(defaults.batch),
             features: defaults.features,
         }

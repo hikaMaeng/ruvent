@@ -1,4 +1,4 @@
-//! Shared envelope types and the journal payload digest.
+//! Shared envelope types and the payload digest.
 
 pub use ruvent_contract::envelope::*;
 

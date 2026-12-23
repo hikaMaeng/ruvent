@@ -17,7 +17,7 @@ pub(crate) fn spawn(handler: HandlerFn, context: Context, limit: Duration, retry
             // A panic is this event's failure.
             Ok(Err(())) => End::Release { delay: retry_delay, failed: true },
             // Past the run limit: this event's failure, unless the run was
-            // held up by a paused channel (B23).
+            // held up by a waiting send (B23).
             Err(_) => End::Release { delay: retry_delay, failed: !context.blocked() },
         };
         let _ = messages.send(Message::Done { key, end }).await;

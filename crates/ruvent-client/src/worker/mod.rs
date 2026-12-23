@@ -33,7 +33,7 @@ use crate::workline::{Completion, Request, WorkLine};
 use handler::HandlerFn;
 use parking_lot::Mutex;
 use pull::{Action, Pull};
-use ruvent_contract::{Assignment, ByeReason, Call, Envelope, EventId, Hello, Name, Outbound, Refusal, WorkerId};
+use ruvent_contract::{Assignment, ByeReason, Call, Closed, Envelope, EventId, Hello, Name, Outbound, Refusal, WorkerId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -105,7 +105,7 @@ pub(crate) enum End {
 
 /// What runs tell the worker, in order per run.
 pub(crate) enum Message {
-    Emit { key: RunKey, event: Envelope, done: oneshot::Sender<Result<(), EmitError>> },
+    Emit { key: RunKey, event: Envelope, done: oneshot::Sender<Result<(), Closed>> },
     Done { key: RunKey, end: End },
 }
 
@@ -313,8 +313,8 @@ impl Actor {
                     Ok(()) => listed = true,
                     Err(_) => watching = false,
                 },
-                Some(event) = incoming.recv() => self.event(event).await,
-                Some(message) = messages.recv() => self.message(message).await,
+                Some(event) = incoming.recv() => self.event(event),
+                Some(message) = messages.recv() => self.message(message),
                 command = commands.recv() => match command {
                     Some(Command::Shutdown(done)) => {
                         self.done.push(done);
@@ -326,12 +326,25 @@ impl Actor {
                         }
                     }
                 },
-                _ = extend::until(extend_at) => self.extend_due().await,
+                _ = extend::until(extend_at) => self.extend_due(),
                 _ = shutdown::grace(self.shutting) => {
-                    self.cut_off().await;
+                    self.cut_off();
+                    self.shutting = Some(Instant::now() + shutdown::LAST_CALLS);
                     break;
                 }
             }
+        }
+        // What was decided last still has to leave; a server that does not
+        // read gets no longer than the grace for it.
+        let lines = std::mem::take(&mut self.lines);
+        let flushed = async {
+            for line in lines.into_values() {
+                line.finish().await;
+            }
+        };
+        tokio::select! {
+            () = flushed => {}
+            () = shutdown::grace(self.shutting) => {}
         }
         for done in self.done.drain(..) {
             let _ = done.send(());
@@ -358,7 +371,7 @@ impl Actor {
         }
     }
 
-    async fn event(&mut self, event: Event) {
+    fn event(&mut self, event: Event) {
         match event {
             Event::Up { server, line_id, epoch, link, welcome, restarted, .. } => {
                 if self.lines.get(&server).is_none_or(|line| line.line.id != line_id) {
@@ -370,7 +383,7 @@ impl Actor {
                 let services: Vec<(usize, Selection, Duration)> =
                     self.services.iter().enumerate().filter(|(_, service)| !service.handlers.is_empty()).map(|(index, service)| (index, service.selection(), service.lease)).collect();
                 let Some(line) = self.lines.get_mut(&server) else { return };
-                line.up(epoch, link, &welcome).await;
+                line.up(epoch, link, &welcome);
                 for (index, selection, lease) in services {
                     line.join(index, self.worker, selection, lease, false);
                 }
@@ -379,7 +392,7 @@ impl Actor {
                 if !self.lines.get(&server).is_some_and(|line| line.is(epoch)) {
                     return;
                 }
-                self.outbound(server, *message).await;
+                self.outbound(server, *message);
             }
             Event::Down { server, epoch, .. } => {
                 let Some(line) = self.lines.get_mut(&server) else { return };
@@ -430,13 +443,13 @@ impl Actor {
         }
     }
 
-    async fn outbound(&mut self, server: Server, message: Outbound) {
+    fn outbound(&mut self, server: Server, message: Outbound) {
         let Some(line) = self.lines.get_mut(&server) else { return };
         match message {
             Outbound::Joined { req } => {
                 if let Some(Request::Join(service)) = line.take(req, |request| matches!(request, Request::Join(_))) {
                     line.joined(service, req);
-                    self.joined(&server, service).await;
+                    self.joined(&server, service);
                 }
             }
             Outbound::Candidates { req, events, more } => {
@@ -470,7 +483,7 @@ impl Actor {
                 } else {
                     self.shared.pulls.lock()[service].1.finish(&server, id);
                     if event.worker == Some(self.worker) && !self.runs.contains_key(&RunKey { server: server.clone(), id: event.id }) {
-                        line.tell(Call::Release { id: event.id, worker: self.worker, delay_ms: 0, failed: false }).await;
+                        line.tell(Call::Release { id: event.id, worker: self.worker, delay_ms: 0, failed: false });
                     }
                 }
             }
@@ -507,9 +520,9 @@ impl Actor {
             }
             Outbound::Assign(assignment) => {
                 self.shared.counters.overflow.fetch_add(1, Ordering::Relaxed);
-                line.tell(Call::Release { id: assignment.event.id, worker: self.worker, delay_ms: 0, failed: false }).await;
+                line.tell(Call::Release { id: assignment.event.id, worker: self.worker, delay_ms: 0, failed: false });
             }
-            Outbound::Committed { seq } => line.committed(seq).await,
+            Outbound::Committed { seq } => line.committed(seq),
             Outbound::Bye(_) => self.disconnected(&server),
             _ => {}
         }
@@ -525,7 +538,7 @@ impl Actor {
 
     /// The join took effect on a new connection: extend this server's runs of
     /// the service there before querying the initial candidate page.
-    async fn joined(&mut self, server: &Server, index: usize) {
+    fn joined(&mut self, server: &Server, index: usize) {
         let now = Instant::now();
         let mut extends = Vec::new();
         for (key, run) in self.runs.iter_mut() {
@@ -536,7 +549,7 @@ impl Actor {
         }
         if let Some(line) = self.lines.get(server) {
             for call in extends {
-                line.tell(call).await;
+                line.tell(call);
             }
         }
         if let Some(join) = self.lines.get(server).and_then(|line| line.join_of(index)) {
@@ -559,17 +572,16 @@ impl Actor {
         self.runs.insert(key, Running { service: index, id, lease, extend_at: extend::due(now, left, lease), abort: AbortGuard(abort) });
     }
 
-    async fn message(&mut self, message: Message) {
+    fn message(&mut self, message: Message) {
         match message {
             Message::Emit { key, event, done } => {
-                let outcome = match self.lines.get(&key.server) {
-                    Some(line) if line.live.is_some() => {
-                        line.tell(Call::Register { seq: None, event }).await;
-                        Ok(())
+                let call = Call::Register { seq: None, event };
+                match self.lines.get(&key.server) {
+                    Some(line) => line.emit(call, done),
+                    None => {
+                        let _ = done.send(Err(Closed));
                     }
-                    _ => Err(EmitError::Disconnected),
-                };
-                let _ = done.send(outcome);
+                }
             }
             Message::Done { key, end } => {
                 let Some(run) = self.runs.remove(&key) else { return };
@@ -578,13 +590,13 @@ impl Actor {
                 match end {
                     End::Complete(follow_ups) => {
                         self.shared.counters.completed.fetch_add(1, Ordering::Relaxed);
-                        line.complete(Completion { id: run.id, worker: self.worker, follow_ups }).await;
+                        line.complete(Completion { id: run.id, worker: self.worker, follow_ups });
                     }
                     End::Release { delay, failed } => {
                         let counter = if failed { &self.shared.counters.released_failed } else { &self.shared.counters.released_later };
                         counter.fetch_add(1, Ordering::Relaxed);
                         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-                        line.tell(Call::Release { id: run.id, worker: self.worker, delay_ms, failed }).await;
+                        line.tell(Call::Release { id: run.id, worker: self.worker, delay_ms, failed });
                     }
                 }
             }
@@ -592,7 +604,7 @@ impl Actor {
     }
 
     /// Extends due leases on live connections. Disconnected runs resume on rejoin.
-    async fn extend_due(&mut self) {
+    fn extend_due(&mut self) {
         let now = Instant::now();
         let mut calls: Vec<(Server, Call)> = Vec::new();
         for (key, run) in self.runs.iter_mut() {
@@ -610,7 +622,7 @@ impl Actor {
         }
         for (server, call) in calls {
             if let Some(line) = self.lines.get(&server) {
-                line.tell(call).await;
+                line.tell(call);
             }
         }
     }
@@ -623,16 +635,16 @@ impl Actor {
 
     /// 2.9 "종료" 4: past the grace, cut the handlers off and give their
     /// events back as not their fault.
-    async fn cut_off(&mut self) {
+    fn cut_off(&mut self) {
         for line in self.lines.values_mut() {
-            line.cancel_claims(self.worker).await;
+            line.cancel_claims(self.worker);
         }
         let runs: Vec<(RunKey, Running)> = self.runs.drain().collect();
         for (key, run) in runs {
             drop(run.abort);
             self.shared.counters.released_later.fetch_add(1, Ordering::Relaxed);
             if let Some(line) = self.lines.get(&key.server) {
-                line.tell(Call::Release { id: run.id, worker: self.worker, delay_ms: 0, failed: false }).await;
+                line.tell(Call::Release { id: run.id, worker: self.worker, delay_ms: 0, failed: false });
             }
         }
     }

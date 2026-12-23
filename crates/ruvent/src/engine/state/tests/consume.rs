@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn a_window_receives_assignments_round_robin_in_join_order() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 10);
     h.join(W2, "work", 10);
     let mut order = Vec::new();
@@ -25,7 +25,7 @@ fn a_window_receives_assignments_round_robin_in_join_order() {
 /// presence is the claim; there is no token (plan 9.15).
 #[test]
 fn an_assignment_carries_the_whole_event_and_the_worker_uuid() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     h.now = 5_000;
     let effects = h.produce(P, work("work").with_id(id(7)));
@@ -43,7 +43,7 @@ fn an_assignment_carries_the_whole_event_and_the_worker_uuid() {
 /// many is the worker's (requirement 6, plan 9.15).
 #[test]
 fn failures_keep_counting_and_the_server_never_acts_on_them() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("work")), types: Vec::new(), lease_ms: 1000, dispatch: false });
     h.call(W1, Call::Window { join: 1, count: 1, bytes: 0 });
     h.produce(P, work("work").with_id(id(1)));
@@ -65,7 +65,7 @@ fn failures_keep_counting_and_the_server_never_acts_on_them() {
 
 #[test]
 fn types_are_lanes_and_an_unsupported_type_does_not_block_the_rest() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("work")), types: vec![20], lease_ms: 1000, dispatch: false });
     h.call(W1, Call::Window { join: 1, count: 5, bytes: 0 });
     h.produce(P, Envelope::claimable(ch("work"), 37, Bytes::new()).with_id(id(1)));
@@ -78,7 +78,7 @@ fn types_are_lanes_and_an_unsupported_type_does_not_block_the_rest() {
 /// (2.4), also to a window said while it is full and work already waits.
 #[test]
 fn a_full_window_gets_more_on_the_last_assignment_and_pending_once_per_window() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("work")), types: Vec::new(), lease_ms: 30_000, dispatch: false });
     for byte in 1..=3 {
         h.produce(P, work("work").with_id(id(byte)));
@@ -100,7 +100,7 @@ fn a_full_window_gets_more_on_the_last_assignment_and_pending_once_per_window() 
 
 #[test]
 fn a_window_of_zero_refuses_and_a_join_holding_nothing_takes_one_event_over_its_byte_bound() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("work")), types: Vec::new(), lease_ms: 30_000, dispatch: false });
     let big = Envelope::claimable(ch("work"), 1, Bytes::from(vec![0; 100]));
     let none = h.produce(P, big.clone().with_id(id(1)));
@@ -115,7 +115,7 @@ fn a_window_of_zero_refuses_and_a_join_holding_nothing_takes_one_event_over_its_
 /// with one more failure and the same id, unclaimed, and the window closes (2.4).
 #[test]
 fn a_lease_that_runs_out_reclaims_under_the_same_id_and_closes_the_window() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("work")), types: Vec::new(), lease_ms: 1000, dispatch: false });
     h.call(W1, Call::Window { join: 1, count: 1, bytes: 0 });
     let first = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
@@ -136,7 +136,7 @@ fn a_lease_that_runs_out_reclaims_under_the_same_id_and_closes_the_window() {
 /// A completion that arrives after the lease end but before the reclaim is accepted (2.4).
 #[test]
 fn a_late_completion_before_the_reclaim_is_accepted_and_after_it_is_dropped() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.call(W1, Call::Join { req: 1, worker: wid(W1), channel: Some(ch("work")), types: Vec::new(), lease_ms: 1000, dispatch: false });
     h.call(W1, Call::Window { join: 1, count: 2, bytes: 0 });
     let first = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
@@ -156,7 +156,7 @@ fn a_late_completion_before_the_reclaim_is_accepted_and_after_it_is_dropped() {
 /// matches no claim. It is counted stale and changes nothing (plan 9.15).
 #[test]
 fn a_report_naming_another_worker_is_stale_and_changes_nothing() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     let assignment = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let before = h.slot(id(1)).unwrap().attempt().unwrap().clone();
@@ -180,7 +180,7 @@ fn a_report_naming_another_worker_is_stale_and_changes_nothing() {
 /// failure count; written ones are due within the reconnect grace (2.4, S20).
 #[test]
 fn a_closed_connection_returns_unwritten_assignments_at_once_and_pulls_written_ones_to_the_grace() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 2);
     let unwritten = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let written = assigned(&h.produce(P, work("work").with_id(id(2))), W1).remove(0);
@@ -199,7 +199,7 @@ fn a_closed_connection_returns_unwritten_assignments_at_once_and_pulls_written_o
 /// connection's join of the same worker uuid (2.4).
 #[test]
 fn extend_moves_the_attempt_to_the_extending_connections_join() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     h.close(W1, &[]);
@@ -217,7 +217,7 @@ fn extend_moves_the_attempt_to_the_extending_connections_join() {
 
 #[test]
 fn moving_a_live_claim_refills_the_source_and_charges_bytes_to_the_target() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 0);
     h.join_as(W2, wid(W1), "work", 0);
     let window = |h: &mut H, session| h.call(session, Call::Window { join: h.join_id(session, "work").1, count: 2, bytes: 1 });
@@ -239,7 +239,7 @@ fn moving_a_live_claim_refills_the_source_and_charges_bytes_to_the_target() {
 /// `Release{failed = false}` keeps the count, `failed = true` raises it, a delay hides it (2.4).
 #[test]
 fn release_keeps_or_raises_the_failure_count_and_a_delay_hides_the_event() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     let first = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let again = h.call(W1, Call::Release { id: id(1), worker: wid(W1), delay_ms: 0, failed: false });
@@ -257,7 +257,7 @@ fn release_keeps_or_raises_the_failure_count_and_a_delay_hides_the_event() {
 /// An explicit claim takes the event from whatever lane it waits in (2.4).
 #[test]
 fn an_explicit_claim_takes_a_waiting_event_and_refuses_claimed_delayed_or_missing_ones() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.produce(P, work("work").with_id(id(1)));
     h.produce(P, work("work").with_id(id(2)).with_not_before(Duration::from_secs(5)));
     let claim = |h: &mut H, id| h.call(W1, Call::Claim { req: 9, worker: wid(W1), id, lease_ms: 1000 });
@@ -274,14 +274,14 @@ fn an_explicit_claim_takes_a_waiting_event_and_refuses_claimed_delayed_or_missin
 fn a_join_needs_the_claim_method_and_nothing_narrower() {
     let mut grants = Grants::new();
     grants.insert("svc".into(), Grant { methods: vec![crate::engine::config::Method::Claim] });
-    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() }, false);
+    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() });
     h.open(W1, hello(Role::Work, 2));
     let join = |h: &mut H, req, channel: Option<Channel>, types: Vec<u16>| sent(&h.call(W1, Call::Join { req, worker: wid(W1), channel, types, lease_ms: 1000, dispatch: false }), W1);
     assert_eq!(join(&mut h, 3, Some(ch("any")), vec![1]), [Outbound::Joined { req: 3 }], "a type of a channel");
     assert_eq!(join(&mut h, 4, None, vec![9_999]), [Outbound::Joined { req: 4 }], "any type on every channel");
     let mut grants = Grants::new();
     grants.insert("svc".into(), Grant { methods: vec![crate::engine::config::Method::Subscribe] });
-    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() }, false);
+    let mut h = H::with(EngineConfig { grants: Some(grants), ..config() });
     h.open(W1, hello(Role::Work, 2));
     assert_eq!(join(&mut h, 8, Some(ch("any")), vec![1]), [Outbound::Refused { req: 8, reason: Refusal::Forbidden }]);
 }
@@ -289,7 +289,7 @@ fn a_join_needs_the_claim_method_and_nothing_narrower() {
 /// A join's name (its `req`) names one join: another selection may not take it.
 #[test]
 fn a_join_name_in_use_is_refused_for_another_selection_and_leaves_nothing_behind() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let join = |h: &mut H, req, types: Vec<u16>| sent(&h.call(W1, Call::Join { req, worker: wid(W1), channel: None, types, lease_ms: 1000, dispatch: false }), W1);
     assert_eq!(join(&mut h, 7, vec![1]), [Outbound::Joined { req: 7 }]);
     assert_eq!(join(&mut h, 7, vec![2]), [Outbound::Refused { req: 7, reason: Refusal::Malformed }], "name 7 holds another selection");
@@ -303,7 +303,7 @@ fn a_join_name_in_use_is_refused_for_another_selection_and_leaves_nothing_behind
 /// not take dispatch events.
 #[test]
 fn a_join_without_a_valid_selection_is_malformed() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     let join = |h: &mut H, req, channel: Option<Channel>, types: Vec<u16>, dispatch| sent(&h.call(W1, Call::Join { req, worker: wid(W1), channel, types, lease_ms: 1000, dispatch }), W1);
     assert_eq!(join(&mut h, 1, None, Vec::new(), false), [Outbound::Refused { req: 1, reason: Refusal::Malformed }], "neither a channel nor a type");
     assert_eq!(join(&mut h, 2, None, vec![1], true), [Outbound::Refused { req: 2, reason: Refusal::Malformed }], "dispatch needs a channel");
@@ -314,15 +314,14 @@ fn a_join_without_a_valid_selection_is_malformed() {
 /// A completion and its follow-ups are one step (2.1).
 #[test]
 fn a_completion_registers_its_follow_ups_in_the_same_step() {
-    let mut h = H::durable(false).cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     h.call(O, Call::Subscribe { req: 1, channel: ch("feed"), after: None });
     let assignment = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
-    let before = h.records.len();
     let effects = h.complete(W1, &assignment, vec![Envelope::claimable(ch("next"), 2, Bytes::new()).with_id(id(2)), Envelope::dispatch(ch("feed"), 19, Bytes::new())]);
-    let written: Vec<&Record> = h.records[before..].iter().collect();
-    assert!(matches!(written.as_slice(), [Record::Remove(_), Record::Register { event, .. }, ..] if event.event_type == 2), "{written:?}");
-    assert!(written.iter().any(|record| matches!(record, Record::Producer { seq: 1, .. })), "the worker's sequence is in the same batch");
+    assert!(h.slot(id(1)).is_none(), "the completed event is gone");
+    assert_eq!(h.waiting("next"), 1, "its claimable follow-up waits");
+    assert_eq!(committed(&effects, W1), [1], "one acknowledgement for the whole step");
     assert!(sent(&effects, O).iter().any(|message| matches!(message, Outbound::Delivery(event) if event.event_type == 19)));
 }
 
@@ -330,7 +329,7 @@ fn a_completion_registers_its_follow_ups_in_the_same_step() {
 /// refuses the whole completion (2.3).
 #[test]
 fn a_follow_up_with_an_active_id_is_skipped_when_identical_and_refuses_the_completion_when_not() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 2);
     h.produce(P, work("other").with_id(id(9)));
     let first = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
@@ -344,7 +343,7 @@ fn a_follow_up_with_an_active_id_is_skipped_when_identical_and_refuses_the_compl
 
 #[test]
 fn a_completion_with_more_follow_ups_than_allowed_is_refused() {
-    let mut h = H::with(EngineConfig { max_follow_ups: 2, ..config() }, false).cast();
+    let mut h = H::with(EngineConfig { max_follow_ups: 2, ..config() }).cast();
     h.join(W1, "work", 1);
     let first = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     let effects = h.complete(W1, &first, (0..3).map(|_| work("x")).collect());
@@ -356,7 +355,7 @@ fn a_completion_with_more_follow_ups_than_allowed_is_refused() {
 /// or `Claim` is refused, `Malformed`, and nothing is claimed (plan 9.15).
 #[test]
 fn a_join_or_claim_without_a_worker_uuid_is_refused() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.produce(P, work("work").with_id(id(1)));
     let joined = h.call(W1, Call::Join { req: 1, worker: [0; 16], channel: Some(ch("work")), types: Vec::new(), lease_ms: 1000, dispatch: false });
     assert_eq!(sent(&joined, W1), [Outbound::Refused { req: 1, reason: Refusal::Malformed }]);
@@ -371,7 +370,7 @@ fn a_join_or_claim_without_a_worker_uuid_is_refused() {
 /// connection is told a fault kind once; each one is counted.)
 #[test]
 fn a_report_without_a_worker_uuid_is_malformed() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     h.produce(P, work("work").with_id(id(1)));
     let seq = h.next_seq(W1);
@@ -392,7 +391,7 @@ fn a_report_without_a_worker_uuid_is_malformed() {
 /// worker may claim it (plan 9.15).
 #[test]
 fn a_matching_failure_report_removes_the_worker_and_raises_the_count_for_another_worker() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     let first = assigned(&h.produce(P, work("work").with_id(id(1))), W1).remove(0);
     assert_eq!((first.event.worker, first.event.failures), (Some(wid(W1)), 0));
@@ -410,7 +409,7 @@ fn a_matching_failure_report_removes_the_worker_and_raises_the_count_for_another
 /// it matches nothing: counted stale, the count unchanged, the claim kept.
 #[test]
 fn a_failure_report_with_the_wrong_worker_is_stale_and_keeps_the_claim() {
-    let mut h = H::volatile().cast();
+    let mut h = H::new().cast();
     h.join(W1, "work", 1);
     h.produce(P, work("work").with_id(id(1)));
     let released = h.call(W1, Call::Release { id: id(1), worker: wid(W2), delay_ms: 0, failed: true });

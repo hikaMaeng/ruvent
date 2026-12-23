@@ -1,6 +1,11 @@
-//! The event server's binary wire protocol, version 6 (plan 2.2, 2.11, 9.15).
+//! The event server's binary wire protocol, version 7 (plan 2.2, 2.11, 9.15).
 //!
-//! Version 6 differs from 5 in naming a claim by the event and the worker
+//! Version 7 differs from 6 in what the server without a journal has to say:
+//! `StatsReply` lost the disk totals and the journal's counters and gained
+//! the count of registrations not taken for want of memory, and `Fault` has
+//! the kind `Overloaded` for them.
+//!
+//! Version 6 differed from 5 in naming a claim by the event and the worker
 //! uuid alone. There is no claim token and no claim mark: an assigned event
 //! carries the uuid of the worker that claimed it, and its presence is the
 //! claim. `Join` and `Claim` carry the worker uuid (a claim request without
@@ -136,7 +141,7 @@ pub use io::{sniff_v1, Parts, RawRecord, RecordReader, HEADER};
 pub use records::{validate, Body, Decoder, Encoder, Message, Side};
 
 /// The only protocol version this build speaks.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Default bound on one record's body (B13).
 pub const MAX_BODY: usize = 16 << 20;
 /// Default: a body below this many bytes is copied into the head's buffer

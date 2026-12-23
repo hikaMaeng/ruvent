@@ -1,17 +1,16 @@
 //! The event server over real TCP: the socket client for whole flows, raw
-//! wire v2 connections where a test must send what a client never would
+//! wire connections where a test must send what a client never would
 //! (retransmissions, gaps, unread sockets, version 1).
 
 use ruvent::{
     Assignment, ByeReason, Bytes, Call, Channel, Client, Engine, EngineConfig, Envelope, EventId, FaultKind, Grant, Grants, Hello, Inbox, Incoming, MemoryConfig, Method, Methods, Name, Outbound,
-    Refusal, Role, SegmentLog, Welcome, WorkerId,
+    Refusal, Role, Welcome, WorkerId,
 };
 use ruvent_client::remote::{connect, Options, Refused};
 use ruvent_protocol::{features, Body, Decoder, Encoder, Message, RecordReader, Side, VERSION};
 use ruvent_server::{serve, Credentials, ServerOptions};
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -91,18 +90,6 @@ async fn delivery(inbox: &mut Inbox) -> Envelope {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let directory = std::env::temp_dir().join(format!("ruvent-server-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&directory);
-    directory
-}
-
-async fn durable(path: &PathBuf, config: EngineConfig) -> Engine {
-    let (journal, recovered) = SegmentLog::open(path).unwrap();
-    Engine::start(config, journal, recovered).await.unwrap()
-}
-
 fn job(channel: &str, payload: &'static [u8]) -> Envelope {
     Envelope::claimable(ch(channel), 1, Bytes::from_static(payload)).with_id(EventId::new_v7())
 }
@@ -122,7 +109,7 @@ fn raw_hello(role: Role, producer: [u8; 16], nonce: [u8; 16]) -> Hello {
     Hello { role, credential: Name::new(""), producer: (role != Role::Observe).then_some(producer), nonce, linger_ms: None, acks: true }
 }
 
-/// One wire v2 connection driven by hand.
+/// One wire connection driven by hand.
 struct Raw {
     reader: RawReader,
     writer: RawWriter,
@@ -209,7 +196,7 @@ fn register(seq: u64, event: Envelope) -> Message {
 
 #[tokio::test]
 async fn a_zero_window_join_lists_waiting_metadata_then_claims_the_selected_registration() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     let (worker, mut inbox) = dial(&server, Hello::worker("x")).await;
@@ -243,23 +230,19 @@ async fn a_zero_window_join_lists_waiting_metadata_then_claims_the_selected_regi
 }
 
 #[tokio::test]
-async fn a_listener_with_a_smaller_body_limit_skips_oversized_recovered_work() {
-    let path = scratch("smaller-body-limit");
+async fn a_listener_with_a_smaller_body_limit_skips_oversized_work() {
+    // Registered by a producer in the server's process, which no listener limits.
+    let engine = Engine::start(EngineConfig::default()).await;
     let big = job("limited", b"payload from an earlier, larger listener");
     let small = job("limited", b"fits");
+    let (producer, _) = ruvent::connect(&engine, Hello::producer("svc"), 16).await.unwrap();
+    producer.register_committed(big.clone()).await.unwrap();
+    producer.register_committed(small.clone()).await.unwrap();
     let old_key = {
-        let engine = durable(&path, EngineConfig::default()).await;
-        let (producer, _) = ruvent::connect(&engine, Hello::producer("svc"), 16).await.unwrap();
-        producer.register_committed(big.clone()).await.unwrap();
-        producer.register_committed(small.clone()).await.unwrap();
         let (worker, _) = ruvent::connect(&engine, Hello::worker("svc"), 16).await.unwrap();
         let join = worker.join(W, Some(ch("limited")), vec![1], LEASE, false).await.unwrap();
-        let key = worker.candidates(join, None, 1).await.unwrap().last().unwrap();
-        drop((producer, worker));
-        engine.shutdown().await.unwrap();
-        key
+        worker.candidates(join, None, 1).await.unwrap().last().unwrap()
     };
-    let engine = durable(&path, EngineConfig::default()).await;
     let server = Server::start(&engine, ServerOptions { max_body: small.payload.len(), ..ServerOptions::default() }).await;
     let (worker, _) = dial(&server, Hello::worker("x")).await;
     let join = worker.join(W, Some(ch("limited")), vec![1], LEASE, false).await.unwrap();
@@ -292,7 +275,7 @@ async fn a_listener_with_a_smaller_body_limit_skips_oversized_recovered_work() {
 
 #[tokio::test]
 async fn two_large_concurrent_pull_claims_progress_with_a_small_socket_queue_budget() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = Server::start(&engine, ServerOptions { unsent: 256, ..ServerOptions::default() }).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     let first_body = Bytes::from(vec![0x35; ruvent_protocol::MAX_BODY]);
@@ -314,7 +297,7 @@ async fn two_large_concurrent_pull_claims_progress_with_a_small_socket_queue_bud
 async fn work_pull_requires_both_hello_and_welcome_to_offer_it() {
     let old = features::ALL & !features::WORK_PULL;
     for (server_bits, peer_bits) in [(features::ALL, old), (old, features::ALL)] {
-        let engine = Engine::volatile(EngineConfig::default()).await;
+        let engine = Engine::start(EngineConfig::default()).await;
         let server = Server::start(&engine, ServerOptions { features: server_bits, ..ServerOptions::default() }).await;
         let (producer, _) = dial(&server, Hello::producer("x")).await;
         let (_, id) = producer.register_committed(job("pull", b"legacy window")).await.unwrap();
@@ -342,7 +325,7 @@ async fn stats(server: &Server) -> ruvent::Stats {
 /// send is refused.
 #[tokio::test]
 async fn each_role_does_its_own_work_over_tcp() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (producer, _produced) = dial(&server, Hello::producer("x")).await;
     let worker_hello = Hello::worker("x");
@@ -391,7 +374,7 @@ async fn stats_until(server: &Server, ready: impl Fn(&ruvent::Stats) -> bool) ->
 /// and another worker claims it.
 #[tokio::test]
 async fn a_failure_report_naming_the_event_and_its_worker_frees_it_for_another_worker() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     let (first, mut first_work) = dial(&server, Hello::worker("x")).await;
@@ -435,7 +418,7 @@ async fn a_wrong_token_and_a_forbidden_method_are_refused_with_their_reason() {
     let mut grants = Grants::new();
     grants.insert("svc".into(), Grant::all());
     grants.insert("reader".into(), Grant { methods: vec![Method::Subscribe, Method::Unsubscribe] });
-    let engine = Engine::volatile(EngineConfig { grants: Some(grants), ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig { grants: Some(grants), ..EngineConfig::default() }).await;
     let server = server(&engine).await;
     let error = connect(&server.address, "nope", Hello::producer("x"), Options::default()).await.err().unwrap();
     assert_eq!((error.kind(), Refused::of(&error)), (io::ErrorKind::PermissionDenied, Some(ByeReason::Token)));
@@ -457,7 +440,7 @@ async fn a_wrong_token_and_a_forbidden_method_are_refused_with_their_reason() {
 /// dropped without a word (2.3).
 #[tokio::test]
 async fn a_retransmission_is_dropped_quietly() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (mut raw, welcome) = Raw::welcomed(&server.address, raw_hello(Role::Produce, [1; 16], [2; 16])).await;
     assert_eq!(welcome.resume, 0);
@@ -476,7 +459,7 @@ async fn a_retransmission_is_dropped_quietly() {
 /// Registrations are not answered one by one: `Committed` is cumulative (2.3).
 #[tokio::test]
 async fn acknowledgements_are_cumulative_not_one_per_registration() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (mut raw, _) = Raw::welcomed(&server.address, raw_hello(Role::Produce, [3; 16], [4; 16])).await;
     raw.send((1..=2000).map(|seq| register(seq, Envelope::dispatch(ch("feed"), 4, Bytes::new())))).await;
@@ -496,7 +479,7 @@ async fn acknowledgements_are_cumulative_not_one_per_registration() {
 /// and a close (2.3, 2.7).
 #[tokio::test]
 async fn a_sequence_gap_is_told_once_and_closes_the_connection() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (mut raw, _) = Raw::welcomed(&server.address, raw_hello(Role::Produce, [5; 16], [6; 16])).await;
     raw.send([register(1, job("work", b"a")), register(3, job("work", b"c")), register(4, job("work", b"d"))]).await;
@@ -516,7 +499,7 @@ async fn a_sequence_gap_is_told_once_and_closes_the_connection() {
 /// says so in `Welcome` (2.3, M8-7).
 #[tokio::test]
 async fn the_same_nonce_reconnects_quietly_and_another_nonce_supersedes() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (mut first, _) = Raw::welcomed(&server.address, raw_hello(Role::Produce, [7; 16], [1; 16])).await;
     first.send([register(1, job("work", b"a"))]).await;
@@ -534,7 +517,7 @@ async fn the_same_nonce_reconnects_quietly_and_another_nonce_supersedes() {
 /// work waits says `more`; a completion opens the slot for the next one (2.4).
 #[tokio::test]
 async fn a_window_takes_work_up_to_its_size_and_a_completion_frees_a_slot() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     for payload in [&b"1"[..], b"2", b"3"] {
@@ -559,7 +542,7 @@ async fn a_window_takes_work_up_to_its_size_and_a_completion_frees_a_slot() {
 /// ways (2.2).
 #[tokio::test]
 async fn a_large_body_arrives_whole() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let body = Bytes::from((0..8u32 << 20).map(|n| (n % 251) as u8).collect::<Vec<u8>>());
     let (producer, _) = dial(&server, Hello::producer("x")).await;
@@ -579,112 +562,39 @@ async fn a_large_body_arrives_whole() {
     producer.register_committed(Envelope::dispatch(ch("feed"), 7, Bytes::new())).await.unwrap();
 }
 
-/// Under memory pressure a work connection does not stop reading: a
-/// follow-up's body is streamed to disk, and the event survives a restart
-/// pointing at its body (2.6 item 4). Nothing pauses the producer meanwhile.
+/// A full server turns new work away and still takes what a completion
+/// brings: the event goes and both kinds of follow-up are applied (2.6).
 #[tokio::test]
-async fn a_work_connection_streams_follow_up_bodies_to_disk_under_pressure() {
-    let path = scratch("spool");
-    let durable_body = Bytes::from(vec![7u8; 20_000]);
-    {
-        let memory = MemoryConfig { limit: Some(10_000), slot_bytes: 100, ..MemoryConfig::default() };
-        let engine = durable(&path, EngineConfig { memory, ..EngineConfig::default() }).await;
-        let server = server(&engine).await;
-        let (producer, _) = dial(&server, Hello::producer("x")).await;
-        let (worker, mut work) = dial(&server, Hello::worker("x")).await;
-        producer.register_committed(job("work", b"p")).await.unwrap();
-        let worker_join = worker.join(W, Some(ch("work")), Vec::new(), LEASE, false).await.unwrap();
-        worker.window(worker_join, 1, 0).await.unwrap();
-        let assigned = assignment(&mut work).await;
-        for _ in 0..11 {
-            producer.register_committed(Envelope::claimable(ch("filler"), 2, Bytes::from(vec![0u8; 1000]))).await.unwrap();
-        }
-        assert!(engine.body_to_disk(durable_body.len() as u64), "{:?}", engine.pressure());
-        let follow_ups =
-            vec![Envelope::claimable(ch("empty-first"), 1, Bytes::new()), Envelope::claimable(ch("next"), 1, durable_body.clone()), Envelope::claimable(ch("empty-last"), 1, Bytes::new())];
-        let seq = worker.complete(assigned.event.id, W, follow_ups).await.unwrap();
-        worker.committed(seq).await.unwrap();
-        assert_eq!(stats(&server).await.waiting, 14, "every registration was taken: nothing paused the producer");
-        drop((producer, worker));
-        server.stop().await;
-    }
-    let engine = durable(&path, EngineConfig::default()).await;
+async fn a_full_server_applies_a_completion_with_large_mixed_follow_ups() {
+    let memory = MemoryConfig { limit: Some(10_000), slot_bytes: 100, ..MemoryConfig::default() };
+    let engine = Engine::start(EngineConfig { memory, ..EngineConfig::default() }).await;
     let server = server(&engine).await;
-    let (worker, mut work) = dial(&server, Hello::worker("x")).await;
-    for (channel, payload) in [("empty-first", Bytes::new()), ("next", durable_body), ("empty-last", Bytes::new())] {
-        let worker_join = worker.join(W, Some(ch(channel)), Vec::new(), LEASE, false).await.unwrap();
-        worker.window(worker_join, 1, 0).await.unwrap();
-        let event = assignment(&mut work).await.event;
-        assert_eq!(event.channel, ch(channel));
-        assert_eq!(event.payload, payload);
+    let (producer, mut told) = dial(&server, Hello::producer("x")).await;
+    let (observer, mut seen) = dial(&server, Hello::observer("x")).await;
+    observer.subscribe(ch("feed"), None).await.unwrap();
+    let (_, parent) = producer.register_committed(job("work", b"p")).await.unwrap();
+    let (worker, _) = dial(&server, Hello::worker("x")).await;
+    worker.claim(parent, W, LEASE).await.unwrap();
+    for _ in 0..20 {
+        producer.register_committed(Envelope::claimable(ch("filler"), 2, Bytes::from(vec![0u8; 1000]))).await.unwrap();
     }
+    let told = tokio::time::timeout(WAIT, told.recv()).await.unwrap();
+    assert!(matches!(told, Some(Incoming::Fault { kind: FaultKind::Overloaded, .. })), "{told:?}");
+    let before = stats(&server).await;
+    assert!(before.memory_used <= before.memory_budget && before.counters.overloaded > 0, "{before:?}");
+    let (kept, sent) = (Bytes::from(vec![0x31; 20_000]), Bytes::from(vec![0x45; 24_000]));
+    let next = Envelope::claimable(ch("next"), 2, kept.clone()).with_id(EventId::new_v7());
+    let seq = worker.complete(parent, W, vec![Envelope::dispatch(ch("feed"), 3, sent.clone()), next.clone()]).await.unwrap();
+    worker.committed(seq).await.unwrap();
+    let delivered = delivery(&mut seen).await;
+    assert_eq!((delivered.channel, delivered.event_type, delivered.payload), (ch("feed"), 3, sent));
+    assert_eq!(worker.claim(next.id, W, LEASE).await.unwrap().event.payload, kept);
+    assert_eq!(stats(&server).await.waiting, before.waiting);
 }
 
 #[tokio::test]
-async fn mixed_follow_ups_deliver_dispatch_and_recover_claimable_under_pressure() {
-    // In the first run either incoming body would cross the watermark. In the
-    // second run the parent slot alone already exceeds it before a body arrives.
-    for (slot_bytes, already_at_watermark) in [(180, false), (8_000, true)] {
-        let path = scratch("mixed-spool");
-        let next_id = EventId::new_v7();
-        let parent_id = EventId::new_v7();
-        let durable_body = Bytes::from(vec![0x31; 20_000]);
-        let delivery_body = Bytes::from(vec![0x45; 24_000]);
-        {
-            let memory = MemoryConfig { limit: Some(10_000), slot_bytes, ..MemoryConfig::default() };
-            let engine = durable(&path, EngineConfig { memory, ..EngineConfig::default() }).await;
-            let server = server(&engine).await;
-            let (producer, _) = dial(&server, Hello::producer("x")).await;
-            producer.register_committed(Envelope::claimable(ch("work"), 1, Bytes::new()).with_id(parent_id)).await.unwrap();
-            let (observer, mut seen) = dial(&server, Hello::observer("x")).await;
-            observer.subscribe(ch("feed"), None).await.unwrap();
-            let (mut worker, _) = Raw::welcomed(&server.address, raw_hello(Role::Work, [71; 16], [72; 16])).await;
-            worker.send([call(Call::Claim { req: 1, id: parent_id, worker: W, lease_ms: 60_000 })]).await;
-            assert!(matches!(worker.expect().await, Message::Outbound(Outbound::Claimed { req: 1, .. })));
-            let pressure = engine.pressure();
-            assert_eq!(pressure.memory_used >= pressure.memory_high, already_at_watermark, "{pressure:?}");
-            assert!(engine.body_to_disk(durable_body.len() as u64));
-            assert!(engine.body_to_disk(delivery_body.len() as u64));
-            let mut follow_ups = vec![Envelope::claimable(ch("next"), 2, durable_body.clone()).with_id(next_id), Envelope::dispatch(ch("feed"), 3, delivery_body.clone())];
-            // Exercise both possible final records of a mixed completion.
-            if already_at_watermark {
-                follow_ups.swap(0, 1);
-            }
-            worker.send([call(Call::Complete { seq: 1, id: parent_id, worker: W, follow_ups })]).await;
-            assert_eq!(worker.expect().await, Message::Outbound(Outbound::Committed { seq: 1 }));
-            let delivered = delivery(&mut seen).await;
-            assert_eq!((delivered.channel, delivered.event_type, delivered.payload), (ch("feed"), 3, delivery_body));
-            let stats = observer.stats().await.unwrap();
-            assert_eq!((stats.claimed, stats.waiting, stats.counters.faults), (0, 1, 0));
-            drop((producer, observer, worker));
-            server.stop().await;
-        }
-        assert_single_spooled_body(&path, &durable_body);
-        let engine = durable(&path, EngineConfig::default()).await;
-        let server = server(&engine).await;
-        let (worker, _) = dial(&server, Hello::worker("x")).await;
-        assert_eq!(worker.claim(parent_id, W, LEASE).await.unwrap_err(), Refusal::Missing);
-        let recovered = worker.claim(next_id, W, LEASE).await.unwrap().event;
-        assert_eq!((recovered.channel, recovered.event_type, recovered.payload), (ch("next"), 2, durable_body));
-    }
-}
-
-/// Journal format 7 has a 20-byte segment header, followed in the body lane
-/// by [length, CRC, payload] frames. Inspect every body segment after shutdown.
-fn assert_single_spooled_body(directory: &std::path::Path, expected: &[u8]) {
-    let files = std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path());
-    let mut segments = files.filter(|path| path.extension().is_some_and(|ext| ext == "seg")).map(|path| std::fs::read(path).unwrap()).filter(|bytes| bytes.starts_with(b"rvseg\0\x07\x03"));
-    let body = segments.next().expect("the completion wrote a body-lane segment");
-    assert!(segments.next().is_none(), "only one body segment");
-    assert_eq!(u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize, expected.len());
-    assert_eq!(&body[28..], expected, "the only body frame belongs to the claimable follow-up");
-}
-
-#[tokio::test]
-async fn an_interrupted_streamed_completion_can_be_retried_on_reconnect() {
-    let path = scratch("spool-reconnect");
-    let memory = MemoryConfig { limit: Some(10_000), ..MemoryConfig::default() };
-    let engine = durable(&path, EngineConfig { memory, ..EngineConfig::default() }).await;
+async fn an_interrupted_completion_can_be_retried_on_reconnect() {
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     let (_, id) = producer.register_committed(job("work", b"parent")).await.unwrap();
@@ -694,7 +604,6 @@ async fn an_interrupted_streamed_completion_can_be_retried_on_reconnect() {
     assert!(matches!(first.expect().await, Message::Outbound(Outbound::Claimed { req: 1, .. })));
 
     let body = Bytes::from(vec![1; 20_000]);
-    assert!(engine.body_to_disk(body.len() as u64));
     let follow_ups = vec![Envelope::claimable(ch("discarded"), 1, body.clone()), Envelope::claimable(ch("interrupted"), 1, body)];
     first.writer.encoder.push(&call(Call::Complete { seq: 1, id, worker: W, follow_ups })).unwrap();
     let records = first.writer.encoder.take().concat();
@@ -721,7 +630,7 @@ async fn an_interrupted_streamed_completion_can_be_retried_on_reconnect() {
 /// bound with `Bye{slow}`; what it already had still arrives before it (S7, 2.6).
 #[tokio::test]
 async fn an_observer_that_does_not_read_is_sent_bye_slow() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = Server::start(&engine, ServerOptions { unsent: 1 << 20, ..ServerOptions::default() }).await;
     let (mut observer, _) = Raw::welcomed(&server.address, raw_hello(Role::Observe, [0; 16], [8; 16])).await;
     observer.send([call(Call::Subscribe { req: 1, channel: ch("feed"), after: None })]).await;
@@ -753,8 +662,7 @@ async fn an_observer_that_does_not_read_is_sent_bye_slow() {
 /// (2.8, B22, M8-5).
 #[tokio::test]
 async fn draining_while_producers_send_misses_no_final_acknowledgement() {
-    let path = scratch("drain");
-    let engine = durable(&path, EngineConfig { durability: ruvent::Durability::Strict, ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let mut producers = Vec::new();
     for index in 0..4u8 {
@@ -810,29 +718,21 @@ async fn draining_while_producers_send_misses_no_final_acknowledgement() {
     assert_eq!(stats.waiting, told, "every applied registration was acknowledged, and nothing more");
 }
 
-/// A claim survives a graceful restart: the worker comes back with the same
-/// uuid, extends and completes it by the event and that uuid, and nothing was reassigned or counted
-/// as a failure (2.4, M8-6, raw connections). A peer that never closes after
-/// its `Bye` holds the shutdown up to the close deadline, far past the
-/// reconnect grace, and still cannot make the claim run out meanwhile.
+/// A stopped server is gone with everything it held, however long a peer that
+/// never closes after its `Bye` holds the shutdown up; its successor is
+/// another server: another id, no producer sequence, and a report for an old
+/// claim is stale (raw connections).
 #[tokio::test]
-async fn a_claim_survives_a_graceful_restart_and_completes_under_its_worker_uuid() {
-    let path = scratch("restart");
-    let (id, generation) = {
-        let engine = durable(&path, EngineConfig { reconnect_grace: Duration::from_millis(100), ..EngineConfig::default() }).await;
+async fn a_restarted_server_has_another_id_and_takes_an_old_report_as_stale() {
+    let (id, before) = {
+        let engine = Engine::start(EngineConfig::default()).await;
         let server = Server::start(&engine, ServerOptions { close: Duration::from_secs(1), ..ServerOptions::default() }).await;
         let (_lingering, _) = Raw::welcomed(&server.address, raw_hello(Role::Observe, [0; 16], [23; 16])).await;
         let (producer, _) = dial(&server, Hello::producer("x")).await;
         let (_, id) = producer.register_committed(job("work", b"p")).await.unwrap();
         let (mut worker, welcome) = Raw::welcomed(&server.address, raw_hello(Role::Work, [21; 16], [22; 16])).await;
-        worker
-            .send([call(Call::Join { req: 1, worker: W, channel: Some(ch("work")), types: Vec::new(), lease_ms: 30_000, dispatch: false }), call(Call::Window { join: 1, count: 1, bytes: 0 })])
-            .await;
-        assert_eq!(worker.expect().await, Message::Outbound(Outbound::Joined { req: 1 }));
-        match worker.expect().await {
-            Message::Outbound(Outbound::Assign(assignment)) => assert_eq!(assignment.event.worker, Some(W), "claimed under the join's worker uuid"),
-            other => panic!("expected an assignment, got {other:?}"),
-        }
+        worker.send([call(Call::Claim { req: 1, id, worker: W, lease_ms: 30_000 })]).await;
+        assert!(matches!(worker.expect().await, Message::Outbound(Outbound::Claimed { req: 1, .. })));
         drop(producer);
         let stopping = tokio::spawn(server.stop());
         assert_eq!(worker.expect().await, Message::Outbound(Outbound::Bye(ByeReason::Draining)));
@@ -842,24 +742,17 @@ async fn a_claim_survives_a_graceful_restart_and_completes_under_its_worker_uuid
         stopping.await.unwrap();
         assert!(started.elapsed() >= Duration::from_millis(500), "the lingering peer held the shutdown to the deadline");
         assert!(engine.stopped().await.is_ok(), "the server shut the engine down");
-        (id, welcome.generation)
+        (id, welcome)
     };
-    let engine = durable(&path, EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (mut worker, welcome) = Raw::welcomed(&server.address, raw_hello(Role::Work, [21; 16], [22; 16])).await;
-    assert!(welcome.generation > generation);
-    worker
-        .send([
-            call(Call::Join { req: 1, worker: W, channel: Some(ch("work")), types: Vec::new(), lease_ms: 30_000, dispatch: false }),
-            call(Call::Window { join: 1, count: 1, bytes: 0 }),
-            call(Call::Extend { id, worker: W }),
-            call(Call::Complete { seq: 1, id, worker: W, follow_ups: Vec::new() }),
-        ])
-        .await;
-    assert_eq!(worker.expect().await, Message::Outbound(Outbound::Joined { req: 1 }));
-    assert_eq!(worker.expect().await, Message::Outbound(Outbound::Committed { seq: 1 }), "accepted: no assignment came first");
+    assert_ne!(welcome.server_id, before.server_id);
+    assert_eq!(welcome.resume, 0);
+    worker.send([call(Call::Complete { seq: 1, id, worker: W, follow_ups: Vec::new() })]).await;
+    assert_eq!(worker.expect().await, Message::Outbound(Outbound::Committed { seq: 1 }), "the sequence starts over");
     let stats = stats(&server).await;
-    assert_eq!((stats.waiting, stats.claimed, stats.counters.reclaimed, stats.counters.stale), (0, 0, 0, 0));
+    assert_eq!((stats.waiting, stats.claimed, stats.counters.stale, stats.counters.faults), (0, 0, 1, 0));
 }
 
 /// Every `Bye` is followed by a staged close: the peer reads the `Bye` and a
@@ -867,7 +760,7 @@ async fn a_claim_survives_a_graceful_restart_and_completes_under_its_worker_uuid
 /// server keeps reading (and dropping) until the peer closes (2.2).
 #[tokio::test]
 async fn a_bye_is_read_whole_even_when_the_peer_had_sent_more_than_the_server_read() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (raw, _) = Raw::welcomed(&server.address, raw_hello(Role::Produce, [31; 16], [32; 16])).await;
     let Raw { mut reader, mut writer } = raw;
@@ -890,7 +783,7 @@ async fn a_bye_is_read_whole_even_when_the_peer_had_sent_more_than_the_server_re
 /// A peer that never closes after `Bye` is closed at the deadline (S20).
 #[tokio::test]
 async fn a_peer_that_never_closes_after_bye_is_closed_at_the_deadline() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let deadline = Duration::from_millis(300);
     let server = Server::start(&engine, ServerOptions { close: deadline, ..ServerOptions::default() }).await;
     let (mut raw, _) = Raw::welcomed(&server.address, raw_hello(Role::Produce, [33; 16], [34; 16])).await;
@@ -911,7 +804,7 @@ async fn a_peer_that_never_closes_after_bye_is_closed_at_the_deadline() {
 /// can read, a version-2 hello with another version gets `Bye{version}`.
 #[tokio::test]
 async fn version_1_and_other_versions_are_refused() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let mut old = TcpStream::connect(&server.address).await.unwrap();
     old.write_all(&[11, 0, 0, 0, 1, 0, 0, 0, 0x01, 1, 0, 2, 0, b'a', b'b']).await.unwrap();
@@ -938,7 +831,7 @@ async fn version_1_and_other_versions_are_refused() {
 /// wait for the reconnect grace (2.4, M8-2).
 #[tokio::test]
 async fn assignments_never_written_go_back_at_once_when_the_worker_goes() {
-    let engine = Engine::volatile(EngineConfig { reconnect_grace: Duration::from_secs(60), ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig { reconnect_grace: Duration::from_secs(60), ..EngineConfig::default() }).await;
     let server = server(&engine).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     let payload = Bytes::from(vec![3u8; 1 << 20]);
@@ -975,7 +868,7 @@ async fn assignments_never_written_go_back_at_once_when_the_worker_goes() {
 /// A backlog larger than one answer is read to the end by subscribing again after the last key.
 #[tokio::test]
 async fn a_backlog_larger_than_one_page_is_read_to_the_end_by_subscribing_again() {
-    let engine = Engine::volatile(EngineConfig { backlog_page: 3, ..EngineConfig::default() }).await;
+    let engine = Engine::start(EngineConfig { backlog_page: 3, ..EngineConfig::default() }).await;
     let server = server(&engine).await;
     let (producer, _) = dial(&server, Hello::producer("x")).await;
     for _ in 0..7 {
@@ -1000,7 +893,7 @@ async fn a_backlog_larger_than_one_page_is_read_to_the_end_by_subscribing_again(
 /// fail with `Closed` instead of hanging.
 #[tokio::test]
 async fn when_the_server_goes_away_the_inbox_closes_and_calls_fail_closed() {
-    let engine = Engine::volatile(EngineConfig::default()).await;
+    let engine = Engine::start(EngineConfig::default()).await;
     let server = server(&engine).await;
     let (observer, mut inbox) = dial(&server, Hello::observer("x")).await;
     engine.shutdown().await.unwrap();

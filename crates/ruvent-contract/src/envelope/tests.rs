@@ -36,16 +36,16 @@ fn the_head_is_38_bytes_and_the_key_adds_four_plus_a_varint() {
     let dispatch = Envelope::dispatch(ch("orders"), 2, Bytes::new());
     assert_eq!(codec::size(&dispatch, Layout::Delivery), 42, "head 38 + payload length 4");
     let waiting = Envelope { key: Some(KEY), ..sample() };
-    assert_eq!(codec::size(&waiting, Layout::Journal), 47, "a small arrival is one varint byte");
+    assert_eq!(codec::size(&waiting, Layout::Stored), 47, "a small arrival is one varint byte");
     assert_eq!(codec::size(&waiting, Layout::Notice), 43);
     let late = Envelope { key: Some(WorkKey { generation: 3, arrival: u64::MAX }), worker: Some(WORKER), ..sample() };
     assert_eq!(codec::size(&late, Layout::Assigned), 56 + 16, "u64::MAX takes ten varint bytes; the worker uuid is 16");
-    for (envelope, layout) in [(&dispatch, Layout::Delivery), (&waiting, Layout::Journal), (&late, Layout::Assigned), (&waiting, Layout::Notice)] {
+    for (envelope, layout) in [(&dispatch, Layout::Delivery), (&waiting, Layout::Stored), (&late, Layout::Assigned), (&waiting, Layout::Notice)] {
         assert_eq!(roundtrip(envelope, layout).unwrap().0.len(), codec::size(envelope, layout));
     }
 }
 
-/// The byte layout, pinned: changing it breaks every peer and every journal.
+/// The byte layout, pinned: changing it breaks every peer and every snapshot file.
 #[test]
 fn an_assigned_event_has_these_exact_bytes() {
     let event = Envelope { failures: 2, key: Some(KEY), not_before: Some(300), worker: Some(WORKER), payload: Bytes::from_static(b"hi"), ..sample() };
@@ -80,11 +80,11 @@ fn a_dispatch_delivery_has_these_exact_bytes() {
 fn layouts_refuse_what_they_must_not_carry() {
     assert_eq!(roundtrip(&sample(), Layout::Delivery).unwrap_err(), Malformed::Forbidden("claimable"));
     assert_eq!(roundtrip(&Envelope::dispatch(ch("c"), 10, Bytes::new()).with_id(EventId::new_v7()), Layout::Assigned).unwrap_err(), Malformed::Forbidden("dispatch"));
-    assert_eq!(roundtrip(&sample(), Layout::Journal).unwrap_err(), Malformed::Missing("work key"));
+    assert_eq!(roundtrip(&sample(), Layout::Stored).unwrap_err(), Malformed::Missing("work key"));
     assert_eq!(roundtrip(&Envelope { key: Some(KEY), ..sample() }, Layout::Assigned).unwrap_err(), Malformed::Missing("worker"), "an assignment names its worker");
     assert_eq!(roundtrip(&Envelope { failures: 1, ..sample() }, Layout::Request).map(|(_, event)| event.failures), Ok(0), "a request never carries failures");
     assert_eq!(roundtrip(&Envelope { worker: Some(WORKER), ..sample() }, Layout::Request).map(|(_, event)| event.worker), Ok(None), "a request never carries a worker");
-    assert_eq!(roundtrip(&Envelope { worker: Some(WORKER), key: Some(KEY), ..sample() }, Layout::Journal).map(|(_, event)| event.worker), Ok(None), "the journal keeps a claim as its own record");
+    assert_eq!(roundtrip(&Envelope { worker: Some(WORKER), key: Some(KEY), ..sample() }, Layout::Stored).map(|(_, event)| event.worker), Ok(None), "a snapshot keeps a claim as its own record");
 }
 
 /// The worker uuid travels only in an assignment; a notice of the same event carries none.
@@ -175,7 +175,7 @@ fn varints_round_trip_and_refuse_overlong_encodings() {
 #[test]
 fn failures_saturate_at_65535() {
     let event = Envelope { failures: u16::MAX, key: Some(KEY), ..sample() };
-    assert_eq!(roundtrip(&event, Layout::Journal).unwrap().1.failures, u16::MAX);
+    assert_eq!(roundtrip(&event, Layout::Stored).unwrap().1.failures, u16::MAX);
     assert_eq!(event.failures.saturating_add(1), u16::MAX);
 }
 
@@ -229,7 +229,7 @@ fn kept(event: &Envelope, layout: Layout) -> Envelope {
     event
 }
 
-const LAYOUTS: [Layout; 5] = [Layout::Request, Layout::Notice, Layout::Assigned, Layout::Delivery, Layout::Journal];
+const LAYOUTS: [Layout; 5] = [Layout::Request, Layout::Notice, Layout::Assigned, Layout::Delivery, Layout::Stored];
 
 proptest! {
     /// Every flag combination either round-trips to what the layout keeps or is refused on encode.

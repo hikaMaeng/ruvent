@@ -2,7 +2,7 @@
 //! are (the line numbers them), everything the server sends comes back in
 //! order. Two ways to reach a server, behind one [`Connector`]:
 //!
-//! * [`Tcp`]: a socket and wire v6 ([`crate::remote::open_raw`]);
+//! * [`Tcp`]: a socket and wire v7 ([`crate::remote::open_raw`]);
 //! * `Local` (the `local` feature): an engine in this process, for
 //!   tests and embedded use. The same producer, worker and
 //!   observer run on either.
@@ -23,6 +23,8 @@ use tokio::sync::mpsc;
 mod local;
 #[cfg(feature = "local")]
 pub use local::Local;
+mod outbox;
+pub(crate) use outbox::Outbox;
 
 /// One welcomed connection.
 pub struct Conn {

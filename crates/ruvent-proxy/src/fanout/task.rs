@@ -142,11 +142,11 @@ impl Hub {
         self.publish_health();
         let mut listing = true;
         loop {
-            // Reports first, commands before the stream: nothing here depends on
-            // their order (a join settles on its call's answer and its server's
-            // confirmation, read in either order), but a stopping hub stops first.
+            // In no fixed order: a stream of joins must not hold up deliveries,
+            // nor deliveries the joins. Nothing depends on the order (a join
+            // settles on its call's answer and its server's confirmation, read
+            // in either order).
             let wake = tokio::select! {
-                biased;
                 report = self.reports.recv() => Wake::Report(report),
                 command = self.commands.recv() => Wake::Command(command),
                 observed = self.stream.recv() => Wake::Observed(observed),

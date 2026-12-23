@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! waiting, delayed, claimed, oldest_ms, memory_used, memory_budget, memory_limit,
-//! depth_capacity, depth_target, disk_used, disk_budget, disk_limit, segments, draining u8,
-//! counters (15 varints, declaration order),
+//! depth_capacity, depth_target, draining u8,
+//! counters (6 varints, declaration order),
 //! type count, (type u16, waiting, oldest_ms)…,
 //! idle lane count, (channel 16, type u16, waiting)…,
 //! ```
@@ -19,37 +19,12 @@ use ruvent_contract::{Channel, Counters, IdleLane, Stats, TypeStat};
 /// Most entries of each top-K list on the wire.
 pub(crate) const LIST: usize = 256;
 
-fn counters(counters: &Counters) -> [u64; 10] {
-    [
-        counters.retransmits,
-        counters.duplicates,
-        counters.stale,
-        counters.reclaimed,
-        counters.faults,
-        counters.released,
-        counters.read_ahead,
-        counters.relocated,
-        counters.segments_removed,
-        counters.checkpoints,
-    ]
+fn counters(counters: &Counters) -> [u64; 6] {
+    [counters.retransmits, counters.duplicates, counters.stale, counters.reclaimed, counters.faults, counters.overloaded]
 }
 
 pub(crate) fn encode(stats: &Stats, out: &mut impl BufMut) {
-    for value in [
-        stats.waiting,
-        stats.delayed,
-        stats.claimed,
-        stats.oldest_ms,
-        stats.memory_used,
-        stats.memory_budget,
-        stats.memory_limit,
-        stats.depth_capacity,
-        stats.depth_target,
-        stats.disk_used,
-        stats.disk_budget,
-        stats.disk_limit,
-        stats.segments,
-    ] {
+    for value in [stats.waiting, stats.delayed, stats.claimed, stats.oldest_ms, stats.memory_used, stats.memory_budget, stats.memory_limit, stats.depth_capacity, stats.depth_target] {
         put_varint(out, value);
     }
     put_bool(out, stats.draining);
@@ -81,17 +56,17 @@ fn count(reader: &mut Reader<'_>) -> Result<usize, ProtocolError> {
 }
 
 pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Stats, ProtocolError> {
-    let mut totals = [0u64; 13];
+    let mut totals = [0u64; 9];
     for value in &mut totals {
         *value = reader.varint()?;
     }
     let draining = boolean(reader)?;
-    let mut c = [0u64; 10];
+    let mut c = [0u64; 6];
     for value in &mut c {
         *value = reader.varint()?;
     }
-    let counters =
-        Counters { retransmits: c[0], duplicates: c[1], stale: c[2], reclaimed: c[3], faults: c[4], released: c[5], read_ahead: c[6], relocated: c[7], segments_removed: c[8], checkpoints: c[9] };
+    let [retransmits, duplicates, stale, reclaimed, faults, overloaded] = c;
+    let counters = Counters { retransmits, duplicates, stale, reclaimed, faults, overloaded };
     let mut types = Vec::new();
     for _ in 0..count(reader)? {
         types.push(TypeStat { event_type: reader.u16()?, waiting: reader.varint()?, oldest_ms: reader.varint()? });
@@ -100,24 +75,6 @@ pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Stats, ProtocolError> {
     for _ in 0..count(reader)? {
         idle_lanes.push(IdleLane { channel: Channel(reader.bytes16()?), event_type: reader.u16()?, waiting: reader.varint()? });
     }
-    let [waiting, delayed, claimed, oldest_ms, memory_used, memory_budget, memory_limit, depth_capacity, depth_target, disk_used, disk_budget, disk_limit, segments] = totals;
-    Ok(Stats {
-        waiting,
-        delayed,
-        claimed,
-        oldest_ms,
-        memory_used,
-        memory_budget,
-        memory_limit,
-        depth_capacity,
-        depth_target,
-        disk_used,
-        disk_budget,
-        disk_limit,
-        segments,
-        draining,
-        counters,
-        types,
-        idle_lanes,
-    })
+    let [waiting, delayed, claimed, oldest_ms, memory_used, memory_budget, memory_limit, depth_capacity, depth_target] = totals;
+    Ok(Stats { waiting, delayed, claimed, oldest_ms, memory_used, memory_budget, memory_limit, depth_capacity, depth_target, draining, counters, types, idle_lanes })
 }
