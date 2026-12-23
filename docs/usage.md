@@ -132,7 +132,7 @@ cargo run --locked --release -p ruvent-server -- crates/ruvent-server/server.exa
 
 저널이 있던 버전의 설정 파일에서 `journal`, `durability`, `storage`, `server_id`를 지운다. 남아 있으면 서버가 오류를 내고 시작하지 않는다.
 
-새 TCP 워커는 연결할 때 서버의 `Welcome`에서 `WORK_PULL` 지원을 확인한다. 서버와 SDK의 와이어 버전이 같아야 하므로 v0.2.1에서 올릴 때는 서버, 워커, 프록시를 함께 교체한다. 버전이 다른 상대에게 `Worker::refused()`가 `Version`을 돌려주면 서버를 교체한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
+새 TCP 워커는 연결할 때 서버의 `Welcome`에서 `WORK_PULL` 지원을 확인한다. 서버와 SDK의 와이어 버전이 같아야 하므로 v0.2.1에서 0.3.0으로 올릴 때는 서버, 워커, 프록시를 함께 교체한다. 버전이 다른 상대에게 `Worker::refused()`가 `Version`을 돌려주면 서버를 교체한 뒤 워커를 다시 시작하거나 서버 목록에서 해당 주소를 뺐다가 넣는다.
 
 Ctrl-C로 서버를 내리면 새 연결의 수신을 멈추고 기존 연결을 정리한다. 이때 남아 있던 작업은 사라진다. 운영 중 대기·착수 건수는 `Stats`로 조회하고 생산 연결을 먼저 정리할 때는 `Drain`을 호출한다. 워커의 `shutdown().await`는 새 착수를 멈추고 실행 중인 작업에 종료 유예를 준 뒤 남은 작업을 반환한다. [서버 문서의 종료 절차](../crates/ruvent-server/README.md)
 
